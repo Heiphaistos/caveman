@@ -4,7 +4,11 @@ package store
 // `caveman learn report --json` and rendered into the static HTML report. It is the
 // local setup-profiler analogue of the cloud Cave Plan: a Cave Score plus a flat,
 // ranked list of token sinks. Everything here is `inferred` — learn never verifies.
-// See docs/CAVEMAN_LEARN_SPEC.md.
+//
+// Two additive blocks carry currency (see learn_pricing.go / learn_attribution.go):
+// `spend` prices provider-counted usage at dated published rates, and confirmed
+// rows carry priced savings behind a named attribution method. Neither is ever
+// `verified`, and neither is ever projected forward.
 
 const (
 	learnSchema = "caveman.learn.v1"
@@ -50,6 +54,71 @@ type LearnPlan struct {
 	// had something honest to report. Additive optional field: the schema stays
 	// `caveman.learn.v1`.
 	Retro *LearnRetro `json:"retro,omitempty"`
+	// ContextDepth is present only when at least one scanned session carried
+	// usage data. Additive optional field: the schema stays `caveman.learn.v1`.
+	ContextDepth *LearnContextDepth `json:"context_depth,omitempty"`
+	// WrapMeasured is present only when the proxy recorded wrap activity in the
+	// window. Additive optional field: the schema stays `caveman.learn.v1`.
+	WrapMeasured *LearnWrapMeasured `json:"wrap_measured,omitempty"`
+	// Spend prices the scanned window from provider-counted usage. Present only
+	// when at least one scanned turn carried billing buckets for a model the
+	// catalog carries. Additive optional field: the schema stays
+	// `caveman.learn.v1`.
+	Spend *LearnSpend `json:"spend,omitempty"`
+	// Confirmed is longitudinal local measurement for fixes explicitly recorded
+	// in Caveman's own outcome ledger. It is omitted until at least one outcome
+	// can be stated, including an honest insufficient-data verdict.
+	Confirmed []LearnConfirmed `json:"confirmed,omitempty"`
+	// Trends is week-over-week change bucketed by UTC ISO week from the
+	// scanned sessions, plus snapshot-derived score history and sink movers
+	// (see learn_trends.go for every field). Medians with n per bucket, no
+	// currency, never a saving; omitted when no dated session was scanned or
+	// the behavioral scan was time-boxed.
+	Trends *LearnTrends `json:"trends,omitempty"`
+	// Portfolio groups existing sink ranking keys for presentation. It introduces
+	// no new estimate and is omitted when no sink has a practice/fix-family join.
+	Portfolio *LearnPortfolio `json:"portfolio,omitempty"`
+	// Repos is emitted only when at least two repositories have at least two
+	// scanned sessions each. Unknown repositories never become a zero bucket.
+	Repos         []LearnRepo `json:"repos,omitempty"`
+	observedTurns int
+	computedAt    string
+	// sessionOutcomes is unexported scan state reused by the experiment harness
+	// so a holdout report costs one corpus walk rather than two.
+	sessionOutcomes []sessionOutcome
+}
+
+// LearnWrapMeasured sums what the proxy itself recorded inside the window:
+// tokens the wrap actually cut on requests it compressed, plus what observe
+// mode measured it would have cut without transforming. Counts are the
+// engine's o200k estimates summed over recorded rows — token volume only,
+// never a dollar, and never blended with the transcript-replay Retro block
+// (the two measure different requests by different methods).
+type LearnWrapMeasured struct {
+	Basis string `json:"basis"` // compression token count basis, e.g. estimated_engine_o200k
+	// WindowDays names the interval the sums cover; 0 means the since
+	// expression did not bound it and the sums are all-time.
+	WindowDays         int   `json:"window_days"`
+	Requests           int64 `json:"requests"`
+	CompressedRequests int64 `json:"compressed_requests"`
+	TokensBefore       int64 `json:"tokens_before"`
+	TokensAfter        int64 `json:"tokens_after"`
+	TokensSaved        int64 `json:"tokens_saved"`
+	// WouldSaveTokens is observe-mode's report-only measurement on rows that
+	// were never transformed; it is disjoint from TokensSaved by construction
+	// (a row books one or the other, never both).
+	WouldSaveTokens int64 `json:"would_save_tokens"`
+}
+
+// LearnContextDepth summarizes how deep scanned sessions ran into their model's
+// context window: each session's PEAK context share, bucketed in tens. Window
+// sizes are assumed per-provider defaults (the dumbzone caveat applies), and
+// every number is transcript arithmetic, never a projection.
+type LearnContextDepth struct {
+	Sessions  int   `json:"sessions"`
+	Over30Pct int   `json:"over_30_pct"`
+	Over50Pct int   `json:"over_50_pct"`
+	Buckets   []int `json:"buckets"` // 10 buckets: peak share 0-10%, 10-20%, ... 90-100%+
 }
 
 // LearnRetro is the retrospective "would-have-saved" block for the scanned
@@ -113,7 +182,8 @@ type LearnWindow struct {
 
 // CaveScore mirrors the cloud Cave Score mechanic (start at 100, subtract capped
 // penalties) but scores local setup leanness. It is `inferred` and distinct from
-// the cloud spend-based Cave Score; it never carries a currency.
+// the cloud spend-based Cave Score. The SCORE itself never carries a currency —
+// it grades setup leanness, not money; spend lives in its own block.
 type CaveScore struct {
 	Score      int              `json:"score"`
 	Basis      string           `json:"basis"`
@@ -133,13 +203,24 @@ type ScoreComponent struct {
 // Sink is one ranked token sink. Class A sinks are asserted as facts; Class B sinks
 // carry softened suggestions with their evidence attached.
 type Sink struct {
-	SinkID           string         `json:"sink_id"`
-	PracticeID       string         `json:"practice_id"`
-	Title            string         `json:"title"`
-	Class            string         `json:"class"`
-	Basis            string         `json:"basis"`
-	TokensPerTurn    int64          `json:"tokens_per_turn"`
-	TokensPerDayRate int64          `json:"tokens_per_day_rate"`
+	SinkID           string `json:"sink_id"`
+	PracticeID       string `json:"practice_id"`
+	Title            string `json:"title"`
+	Class            string `json:"class"`
+	Basis            string `json:"basis"`
+	TokensPerTurn    int64  `json:"tokens_per_turn"`
+	TokensPerDayRate int64  `json:"tokens_per_day_rate"`
+	// TokensObserved is a window-bounded historical total. It is never folded
+	// into TokensPerTurn or TokensPerDayRate; ranking may derive a daily
+	// equivalent from it without changing its public meaning.
+	TokensObserved int64 `json:"tokens_observed,omitempty"`
+	// Spend fields price the two token quantities above at the user's own
+	// MEASURED effective input rate (see learn_pricing.go), not at list. They
+	// are omitted whenever the window carried no priceable provider-counted
+	// usage. They are spend attribution, never a savings claim: a sink's dollar
+	// figure says what this context costs, not what removing it would return.
+	SpendUSDPerDay   float64        `json:"spend_usd_per_day,omitempty"`
+	SpendUSDObserved float64        `json:"spend_usd_observed,omitempty"`
 	Evidence         map[string]any `json:"evidence"`
 	Suggestion       string         `json:"suggestion"`
 	Framing          string         `json:"framing"`

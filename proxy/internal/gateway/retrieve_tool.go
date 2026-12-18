@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/JuliusBrussee/caveman/proxy/providers"
@@ -52,6 +53,21 @@ func injectRetrieveTool(provider, routePath string, body []byte) ([]byte, bool) 
 	if hasRetrieveTool(body) {
 		return body, false
 	}
+	root, ok := gatewayRootObjectSpan(body)
+	if !ok {
+		return body, false
+	}
+	if providerUsesGeminiTools(provider, routePath) {
+		// Gemini forbids setting `tools` when explicit `cachedContent` is used (HTTP 400).
+		if _, hasCached := gatewayFindObjectField(body, root, "cachedContent"); hasCached {
+			return body, false
+		}
+		// Never inject when function calling is disabled (`mode: "NONE"`) or locked to
+		// an explicit `allowedFunctionNames` allowlist that omits `caveman_retrieve`.
+		if !geminiAllowsInjectedRetrieveTool(body, root) {
+			return body, false
+		}
+	}
 	tool := retrieveTool{
 		Name:        retrieveToolName,
 		Description: retrieveToolDescription,
@@ -60,10 +76,6 @@ func injectRetrieveTool(provider, routePath string, body []byte) ([]byte, bool) 
 	}
 	toolBytes, err := json.Marshal(providerToolSchema(provider, routePath, tool))
 	if err != nil || !json.Valid(toolBytes) {
-		return body, false
-	}
-	root, ok := gatewayRootObjectSpan(body)
-	if !ok {
 		return body, false
 	}
 	toolsSpan, hasTools := gatewayFindObjectField(body, root, "tools")
@@ -75,16 +87,41 @@ func injectRetrieveTool(provider, routePath string, body []byte) ([]byte, bool) 
 		if !ok {
 			return body, false
 		}
+		// Gemini requires all function declarations inside a single
+		// `{"functionDeclarations":[...]}` Tool object (a second object returns 400).
+		if providerUsesGeminiTools(provider, routePath) {
+			for _, el := range elements {
+				declSpan, found := gatewayFindObjectField(body, el, "functionDeclarations")
+				if !found || declSpan.start >= len(body) || body[declSpan.start] != '[' {
+					continue
+				}
+				decls, ok := gatewayArrayElements(body, declSpan)
+				if !ok {
+					return body, false
+				}
+				declBytes, derr := json.Marshal(map[string]any{
+					"name":        tool.Name,
+					"description": tool.Description,
+					"parameters":  tool.Parameters,
+				})
+				if derr != nil || !json.Valid(declBytes) {
+					return body, false
+				}
+				insertAt := declSpan.end - 1
+				prefix := []byte(nil)
+				if len(decls) > 0 {
+					prefix = []byte(",")
+				}
+				out := slices.Concat(body[:insertAt], prefix, declBytes, body[insertAt:])
+				return out, json.Valid(out)
+			}
+		}
 		insertAt := toolsSpan.end - 1
 		prefix := []byte(nil)
 		if len(elements) > 0 {
 			prefix = []byte(",")
 		}
-		out := make([]byte, 0, len(body)+len(prefix)+len(toolBytes))
-		out = append(out, body[:insertAt]...)
-		out = append(out, prefix...)
-		out = append(out, toolBytes...)
-		out = append(out, body[insertAt:]...)
+		out := slices.Concat(body[:insertAt], prefix, toolBytes, body[insertAt:])
 		return out, json.Valid(out)
 	}
 
@@ -93,25 +130,76 @@ func injectRetrieveTool(provider, routePath string, body []byte) ([]byte, bool) 
 	if gatewayObjectEmpty(body, root) {
 		prefix = []byte(`"tools":[`)
 	}
-	out := make([]byte, 0, len(body)+len(prefix)+len(toolBytes)+1)
-	out = append(out, body[:insertAt]...)
-	out = append(out, prefix...)
-	out = append(out, toolBytes...)
-	out = append(out, ']')
-	out = append(out, body[insertAt:]...)
+	out := slices.Concat(body[:insertAt], prefix, toolBytes, []byte{']'}, body[insertAt:])
 	if !json.Valid(out) {
 		return body, false
 	}
 	return out, true
 }
 
+func geminiAllowsInjectedRetrieveTool(body []byte, root gatewayJSONSpan) bool {
+	tcSpan, found := gatewayFindObjectField(body, root, "toolConfig")
+	if !found {
+		return true
+	}
+	var tc struct {
+		FunctionCallingConfig *struct {
+			Mode                 string   `json:"mode"`
+			AllowedFunctionNames []string `json:"allowedFunctionNames"`
+		} `json:"functionCallingConfig"`
+	}
+	if json.Unmarshal(body[tcSpan.start:tcSpan.end], &tc) != nil || tc.FunctionCallingConfig == nil {
+		return true
+	}
+	mode := strings.ToUpper(strings.TrimSpace(tc.FunctionCallingConfig.Mode))
+	if mode == "NONE" {
+		return false
+	}
+	if len(tc.FunctionCallingConfig.AllowedFunctionNames) > 0 {
+		for _, n := range tc.FunctionCallingConfig.AllowedFunctionNames {
+			if n == retrieveToolName {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func hasRetrieveTool(body []byte) bool {
+	return requestToolMatches(body, func(name string) bool { return name == retrieveToolName })
+}
+
+// hasMcpRetrieveTool accepts only a namespaced MCP spelling. Bare
+// caveman_retrieve may be an unrelated caller tool and cannot prove recovery.
+func hasMcpRetrieveTool(body []byte) bool {
+	return requestToolMatches(body, func(name string) bool {
+		return name != retrieveToolName && providers.IsRecoveryToolName(name)
+	})
+}
+
+func requestToolMatches(body []byte, match func(string) bool) bool {
 	var root map[string]any
 	if json.Unmarshal(body, &root) != nil {
 		return false
 	}
 	tools, _ := root["tools"].([]any)
-	return toolNameInList(tools, retrieveToolName)
+	if toolNameInList(tools, match) {
+		return true
+	}
+	// Codex (Desktop and newer CLI builds) declares its catalog in an input[]
+	// item {"type":"additional_tools","tools":[...]} instead of top-level tools.
+	input, _ := root["input"].([]any)
+	for _, item := range input {
+		im, _ := item.(map[string]any)
+		if im == nil || im["type"] != "additional_tools" {
+			continue
+		}
+		if tools, _ := im["tools"].([]any); toolNameInList(tools, match) {
+			return true
+		}
+	}
+	return false
 }
 
 type gatewayJSONSpan struct {
@@ -333,24 +421,36 @@ func providerUsesOpenAITools(provider string) bool {
 	}
 }
 
-func toolNameInList(tools []any, name string) bool {
+func toolNameInList(tools []any, match func(string) bool) bool {
 	for _, t := range tools {
 		tm, _ := t.(map[string]any)
 		if tm == nil {
 			continue
 		}
-		if n, _ := tm["name"].(string); n == name {
+		if n, _ := tm["name"].(string); match(n) {
 			return true
 		}
 		if fn, _ := tm["function"].(map[string]any); fn != nil {
-			if n, _ := fn["name"].(string); n == name {
+			if n, _ := fn["name"].(string); match(n) {
+				return true
+			}
+		}
+		// Responses namespace {"type":"namespace","name":"mcp__caveman","tools":[...]}:
+		// the model-visible name of a member is the namespace joined to its name, so
+		// only that joined spelling may match — never the bare member name.
+		if tm["type"] == "namespace" {
+			ns, _ := tm["name"].(string)
+			members, _ := tm["tools"].([]any)
+			if ns != "" && toolNameInList(members, func(n string) bool {
+				return n != "" && match(strings.TrimSuffix(ns, "__")+"__"+n)
+			}) {
 				return true
 			}
 		}
 		declarations, _ := tm["functionDeclarations"].([]any)
 		for _, declaration := range declarations {
 			declarationMap, _ := declaration.(map[string]any)
-			if n, _ := declarationMap["name"].(string); n == name {
+			if n, _ := declarationMap["name"].(string); match(n) {
 				return true
 			}
 		}
@@ -481,12 +581,12 @@ func retrieveArgs(argBytes []byte) (handle, query string) {
 }
 
 func appendRetrieveResult(provider, routePath string, reqBody, respBody []byte, callID, recovered string) ([]byte, bool) {
-	var req map[string]any
-	if json.Unmarshal(reqBody, &req) != nil {
+	req, ok := decodeForRewrite(reqBody)
+	if !ok {
 		return nil, false
 	}
-	var resp map[string]any
-	if json.Unmarshal(respBody, &resp) != nil {
+	resp, ok := decodeForRewrite(respBody)
+	if !ok {
 		return nil, false
 	}
 	if providerUsesGeminiTools(provider, routePath) {
@@ -601,6 +701,7 @@ func addUsage(a, b providers.UsageObservation) providers.UsageObservation {
 		a.Malformed = true
 	}
 	a.Malformed = a.Malformed || b.Malformed
+	a.ProviderError = a.ProviderError || b.ProviderError
 	a.CacheObserved = a.CacheObserved || b.CacheObserved
 	a.CacheStatus = aggregateCacheStatus(a)
 	if a.PricingUnsupportedReason == "" {
@@ -646,9 +747,49 @@ func bufferedBody(resp *http.Response, body []byte) *http.Response {
 	return resp
 }
 
-func stripRetrieveCall(provider, routePath string, respBody []byte) ([]byte, bool) {
+// decodeForRewrite decodes a document that will be re-marshalled after being
+// mutated, so it must not lose information the sender put in it.
+//
+// UseNumber is load-bearing. encoding/json decodes an untyped JSON number into
+// float64, which represents integers exactly only up to 2^53, so a plain
+// decode-mutate-remarshal silently rounds every larger integer literal
+// ANYWHERE in the document — not just near the field being changed. In this
+// file that reaches a sibling tool_use's arguments on the way back to the
+// agent, and the whole conversation history on the way back upstream.
+// json.Number keeps the literal and marshals it back verbatim. Same defect as
+// #1057 on the Bedrock adapter.
+//
+// Only string/slice/map assertions are made on these documents, so carrying
+// json.Number through costs the callers nothing.
+// The trailing-input check is not optional. json.Unmarshal rejects a document
+// with trailing bytes after the top-level value; a Decoder stops at the end of
+// the first value and does not care what follows. Without the check a body with
+// trailing bytes would go from "not JSON we understand, hand it back untouched"
+// to "rewrite it, and drop the trailing bytes", losing caller bytes.
+//
+// It has to be a second Decode returning io.EOF, not decoder.More(). More()
+// answers "is there another element in the current array or object", which is
+// not the same question: it returns FALSE for a trailing closing delimiter, so
+// `{...}]` and `{...}}` would still be accepted and silently lose that byte.
+// Requiring io.EOF matches json.Unmarshal's acceptance set exactly — trailing
+// whitespace passes, any trailing byte at all does not.
+func decodeForRewrite(body []byte) (map[string]any, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
 	var root map[string]any
-	if json.Unmarshal(respBody, &root) != nil {
+	if decoder.Decode(&root) != nil {
+		return nil, false
+	}
+	var trailing json.RawMessage
+	if decoder.Decode(&trailing) != io.EOF {
+		return nil, false
+	}
+	return root, true
+}
+
+func stripRetrieveCall(provider, routePath string, respBody []byte) ([]byte, bool) {
+	root, ok := decodeForRewrite(respBody)
+	if !ok {
 		return respBody, false
 	}
 	changed := false

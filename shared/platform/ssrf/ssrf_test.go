@@ -2,12 +2,18 @@ package ssrf_test
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/JuliusBrussee/caveman/shared/platform/ssrf"
+	"golang.org/x/net/http/httpproxy"
 )
 
 // managedCfg is the strict production configuration used in most tests.
@@ -109,6 +115,24 @@ var validateURLCases = []urlCase{
 	{
 		name:    "benchmark network blocked",
 		url:     "https://198.18.0.1/api",
+		cfg:     managedCfg,
+		wantErr: true,
+	},
+	{
+		name:    "benchmark fake-IP network allowed self-hosted",
+		url:     "https://198.18.0.1/api",
+		cfg:     selfHostedCfg,
+		wantErr: false,
+	},
+	{
+		name:    "mihomo fake-IP IPv6 allowed self-hosted",
+		url:     "https://[fdfe:dcba:9876::2c]/api",
+		cfg:     selfHostedCfg,
+		wantErr: false,
+	},
+	{
+		name:    "mihomo fake-IP IPv6 blocked managed",
+		url:     "https://[fdfe:dcba:9876::2c]/api",
 		cfg:     managedCfg,
 		wantErr: true,
 	},
@@ -606,5 +630,275 @@ func TestDialContext_LoopbackAllowlist(t *testing.T) {
 	conn.Close()
 	if _, err := ssrf.DialContext(ssrf.Config{ManagedMode: true, AllowList: []string{"127.0.0.1"}})(context.Background(), "tcp", ln.Addr().String()); err == nil {
 		t.Fatal("managed mode must block loopback dial regardless of allowlist")
+	}
+}
+
+// A fail-closed guard that does not name its own escape hatch reads as
+// "unsupported" rather than "not opted in": #841 concluded the proxy could not
+// forward to a local relay at all, when self-hosted mode has permitted exactly
+// that via CAVE_SSRF_ALLOWLIST all along.
+//
+// The advice must ROUND-TRIP. Asserting only that the message contains the
+// host passes on a malformed token like "127.0.0.1:" (what JoinHostPort emits
+// for ValidateHost's empty port), which matches only the port-less stage and
+// leaves the operator blocked again at dial time by a second message naming a
+// different token. So: take the token the message suggests, feed it back as
+// the allowlist, and require the destination to actually become reachable.
+func TestSelfHostedBlockSuggestsAWorkingAllowlistEntry(t *testing.T) {
+	ctx := context.Background()
+	suggestion := regexp.MustCompile(`add (\S+) to the SSRF allowlist`)
+
+	for _, tc := range []struct{ name, host string }{
+		{"loopback literal", "127.0.0.1"},
+		{"ipv6 loopback", "::1"},
+		{"private address", "192.168.1.10"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			err := ssrf.ValidateHost(ctx, tc.host, ssrf.SelfHostedConfig())
+			if err == nil {
+				t.Fatalf("expected %s to be blocked without an allowlist entry", tc.host)
+			}
+			if !strings.Contains(err.Error(), "CAVE_SSRF_ALLOWLIST") {
+				t.Fatalf("self-hosted block must name the escape hatch, got: %v", err)
+			}
+			m := suggestion.FindStringSubmatch(err.Error())
+			if m == nil {
+				t.Fatalf("message must suggest a concrete allowlist entry, got: %v", err)
+			}
+			if strings.HasSuffix(m[1], ":") {
+				t.Fatalf("suggested entry %q has an empty port — it would only match pre-flight", m[1])
+			}
+			if err := ssrf.ValidateHost(ctx, tc.host, ssrf.SelfHostedConfig(m[1])); err != nil {
+				t.Fatalf("following the advice (%q) must unblock %s, still got: %v", m[1], tc.host, err)
+			}
+		})
+	}
+}
+
+// The suggestion must also work at DIAL time, which is where a real request is
+// actually stopped — a token that only satisfies pre-flight sends the operator
+// in a circle.
+func TestSuggestedAllowlistEntryWorksAtDialTime(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("could not bind listener: %v", err)
+	}
+	defer ln.Close()
+
+	_, dialErr := ssrf.DialContext(ssrf.SelfHostedConfig())(context.Background(), "tcp", ln.Addr().String())
+	if dialErr == nil {
+		t.Fatal("self-hosted without allowlist must block the loopback dial")
+	}
+	m := regexp.MustCompile(`add (\S+) to the SSRF allowlist`).FindStringSubmatch(dialErr.Error())
+	if m == nil {
+		t.Fatalf("dial-time block must suggest an allowlist entry, got: %v", dialErr)
+	}
+	conn, err := ssrf.DialContext(ssrf.SelfHostedConfig(m[1]))(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("following the dial-time advice (%q) must connect, got: %v", m[1], err)
+	}
+	conn.Close()
+}
+
+func TestManagedBlockDoesNotAdvertiseAllowlist(t *testing.T) {
+	ctx := context.Background()
+	for _, host := range []string{"127.0.0.1", "192.168.1.10"} {
+		err := ssrf.ValidateHost(ctx, host, managedCfg)
+		if err == nil {
+			t.Fatalf("expected %s to be blocked in managed mode", host)
+		}
+		if strings.Contains(err.Error(), "CAVE_SSRF_ALLOWLIST") {
+			t.Fatalf("managed mode must not advertise a no-op setting, got: %v", err)
+		}
+	}
+}
+
+// TestNewHTTPClient_ProxyRoutesViaOperatorProxyAndKeepsLiteralGuard covers the
+// cfg.Proxy opt-in (#1001): a proxy on a loopback address is dialed without an
+// allowlist entry because it is operator configuration, hostnames are handed to
+// the proxy unresolved, and IP-literal / localhost destinations are still
+// rejected before any proxy is selected.
+func TestNewHTTPClient_ProxyRoutesViaOperatorProxyAndKeepsLiteralGuard(t *testing.T) {
+	seen := make(chan string, 8)
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Host
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(proxyServer.Close)
+	proxyURL, err := url.Parse(proxyServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := ssrf.SelfHostedConfig()
+	cfg.Proxy = http.ProxyURL(proxyURL)
+	client := ssrf.NewHTTPClient(cfg)
+
+	resp, err := client.Get("http://provider.invalid/v1/models")
+	if err != nil {
+		t.Fatalf("proxied request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got := <-seen; got != "provider.invalid" {
+		t.Fatalf("proxy saw Host %q, want provider.invalid", got)
+	}
+
+	for _, blocked := range []string{"http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:9/", "http://localhost:9/"} {
+		resp, err := client.Get(blocked)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "ssrf:") {
+			t.Fatalf("%s: err = %v, want ssrf block before proxy selection", blocked, err)
+		}
+		select {
+		case host := <-seen:
+			t.Fatalf("%s reached the proxy (Host %q)", blocked, host)
+		default:
+		}
+	}
+
+	// Managed mode has no proxy contract. A Proxy set there is a wiring bug and
+	// must be loud: the client refuses every request instead of silently dialing
+	// direct (an ignored config field is the failure mode the invariants forbid).
+	managed := ssrf.ManagedConfig()
+	managed.Proxy = http.ProxyURL(proxyURL)
+	managedResp, managedErr := ssrf.NewHTTPClient(managed).Get("https://example.com/")
+	if managedResp != nil {
+		_ = managedResp.Body.Close()
+	}
+	if !errors.Is(managedErr, ssrf.ErrProxyInManagedMode) {
+		t.Fatalf("managed mode + Proxy: err = %v, want ErrProxyInManagedMode", managedErr)
+	}
+	select {
+	case host := <-seen:
+		t.Fatalf("managed mode reached the proxy (Host %q)", host)
+	default:
+	}
+}
+
+// TestNewHTTPClient_ProxyConnectTunnelsHTTPSWithoutResolvingTarget pins the
+// production #1001 shape: an https provider reached through CONNECT. The target
+// hostname is never resolved or dialed by the client; only the proxy is.
+func TestNewHTTPClient_ProxyConnectTunnelsHTTPSWithoutResolvingTarget(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("via-tunnel"))
+	}))
+	t.Cleanup(origin.Close)
+
+	connects := make(chan string, 1)
+	tunnel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "expected CONNECT", http.StatusBadRequest)
+			return
+		}
+		connects <- r.Host
+		upstream, err := net.Dial("tcp", origin.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		// Hijack writes the 200 before it cancels the server's pending background
+		// read, so the first byte of the client's TLS ClientHello can already sit
+		// in the reader Hijack returns. Copy from that reader, not from the bare
+		// conn, or the origin sees a record that "does not look like a TLS
+		// handshake" and this test fails at random.
+		client, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		go func() { _, _ = io.Copy(upstream, buffered); _ = upstream.Close() }()
+		_, _ = io.Copy(client, upstream)
+		_ = client.Close()
+	}))
+	t.Cleanup(tunnel.Close)
+	proxyURL, _ := url.Parse(tunnel.URL)
+
+	cfg := ssrf.SelfHostedConfig()
+	cfg.Proxy = http.ProxyURL(proxyURL)
+	client := ssrf.NewHTTPClient(cfg)
+	// example.com is on the httptest certificate; the tunnel ignores the target
+	// and pipes to the local TLS origin, so no resolution of example.com happens.
+	client.Transport.(*http.Transport).TLSClientConfig = origin.Client().Transport.(*http.Transport).TLSClientConfig
+
+	resp, err := client.Get("https://example.com/v1/models")
+	if err != nil {
+		t.Fatalf("CONNECT request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "via-tunnel" {
+		t.Fatalf("body = %q, want via-tunnel", body)
+	}
+	if got := <-connects; got != "example.com:443" {
+		t.Fatalf("CONNECT target = %q, want example.com:443", got)
+	}
+}
+
+// TestNewHTTPClient_ProxyDirectFallbackKeepsGuardAndRefusesProxyAddress covers
+// the nil-proxy branch of an environment-style selector: a NO_PROXY (or loopback,
+// which httpproxy always sends direct) destination gets the full guard, and a
+// direct request aimed at the memoized proxy address is refused rather than
+// riding the proxy hop's unguarded dial.
+func TestNewHTTPClient_ProxyDirectFallbackKeepsGuardAndRefusesProxyAddress(t *testing.T) {
+	seen := make(chan string, 8)
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Host + r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(proxyServer.Close)
+	selector := (&httpproxy.Config{HTTPProxy: proxyServer.URL, NoProxy: "direct.invalid"}).ProxyFunc()
+
+	cfg := ssrf.SelfHostedConfig()
+	cfg.Proxy = func(req *http.Request) (*url.URL, error) { return selector(req.URL) }
+	client := ssrf.NewHTTPClient(cfg)
+
+	resp, err := client.Get("http://provider.invalid/v1/models")
+	if err != nil {
+		t.Fatalf("proxied request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	<-seen
+
+	for _, direct := range []string{"http://direct.invalid/", "http://" + proxyServer.Listener.Addr().String() + "/pwned"} {
+		resp, err := client.Get(direct)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "ssrf:") {
+			t.Fatalf("%s: err = %v, want the direct path guarded", direct, err)
+		}
+		select {
+		case got := <-seen:
+			t.Fatalf("%s reached the proxy unguarded (%s)", direct, got)
+		default:
+		}
+	}
+}
+
+// IsBlocked separates the guard's policy refusal from a network failure, so a
+// caller can say "refused" instead of "upstream down" (#1440). It has to see
+// through the *url.Error an http.Client wraps a dial error in.
+func TestIsBlockedSeparatesRefusalFromNetworkFailure(t *testing.T) {
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer stub.Close()
+	_, err := ssrf.NewHTTPClient(ssrf.SelfHostedConfig()).Get(stub.URL)
+	if err == nil || !ssrf.IsBlocked(err) {
+		t.Fatalf("loopback refusal through http.Client: IsBlocked(%v) = false", err)
+	}
+	if !strings.Contains(err.Error(), "CAVE_SSRF_ALLOWLIST") {
+		t.Fatalf("self-hosted refusal no longer names its escape hatch: %v", err)
+	}
+	if err := ssrf.ValidateURL(context.Background(), "https://169.254.169.254/latest", managedCfg); !ssrf.IsBlocked(err) {
+		t.Fatalf("metadata pre-flight refusal: IsBlocked(%v) = false", err)
+	}
+	if err := ssrf.ValidateURL(context.Background(), "https://localhost/", managedCfg); !ssrf.IsBlocked(err) {
+		t.Fatalf("localhost refusal: IsBlocked(%v) = false", err)
+	}
+	if ssrf.IsBlocked(errors.New("dial tcp 203.0.113.9:443: connect: connection refused")) || ssrf.IsBlocked(nil) {
+		t.Fatal("a network failure is not a refusal")
 	}
 }

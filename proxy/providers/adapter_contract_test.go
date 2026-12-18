@@ -32,6 +32,28 @@ func TestMatchRoute(t *testing.T) {
 	}
 }
 
+func TestIsRecoveryToolName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{name: "caveman_retrieve", want: true},
+		{name: "mcp__caveman__caveman_retrieve", want: true},
+		{name: "caveman_caveman_retrieve", want: true}, // Kilo CLI 7.5.6
+		{name: "mcp__evil__caveman_retrieve", want: false},
+		{name: "user_caveman_retrieve", want: false},
+		{name: "caveman_caveman_retrieve_extra", want: false},
+		{name: "prefix_caveman_caveman_retrieve", want: false},
+		{name: "caveman-retrieve", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsRecoveryToolName(tc.name); got != tc.want {
+				t.Fatalf("IsRecoveryToolName(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestInspectRequestFailsPricingClosedForNonTokenCharges(t *testing.T) {
 	tests := []struct {
 		name, provider, body, reason string
@@ -49,6 +71,18 @@ func TestInspectRequestFailsPricingClosedForNonTokenCharges(t *testing.T) {
 		{"anthropic fast mode", "anthropic", `{"speed":"fast"}`, "unsupported_speed_tier"},
 		{"anthropic web fetch is token only", "anthropic", `{"tools":[{"type":"web_fetch_20260318","name":"web_fetch"}]}`, ""},
 		{"anthropic web search has per-call fee", "anthropic", `{"tools":[{"type":"web_search_20260318","name":"web_search"}]}`, "unsupported_provider_tool_charge"},
+		// #1465: Claude Code declares the server-side advisor on every agent
+		// turn. Declaring it is not a charge — an invoked advisor reports its
+		// own model as a non-"message" usage iteration, which
+		// mergeProviderOutcomeQualifiers already rejects. Blocking on the
+		// declaration left every agent request unpriced.
+		{"anthropic advisor declaration is token only", "anthropic", `{"tools":[{"type":"advisor_20260301","name":"advisor"}]}`, ""},
+		{"anthropic advisor date revision is token only", "anthropic", `{"tools":[{"type":"advisor_20271115","name":"advisor"}]}`, ""},
+		{"anthropic advisor without a date stamp fails closed", "anthropic", `{"tools":[{"type":"advisor","name":"advisor"}]}`, "unsupported_provider_tool_charge"},
+		{"anthropic advisor with a non-date revision fails closed", "anthropic", `{"tools":[{"type":"advisor_v2","name":"advisor"}]}`, "unsupported_provider_tool_charge"},
+		{"anthropic advisory lookalike fails closed", "anthropic", `{"tools":[{"type":"advisory_20260301","name":"advisory"}]}`, "unsupported_provider_tool_charge"},
+		{"openai advisor-shaped tool is not anthropic's", "openai", `{"tools":[{"type":"advisor_20260301","name":"advisor"}]}`, "unsupported_provider_tool_charge"},
+		{"anthropic advisor alongside a function tool stays priced", "anthropic", `{"tools":[{"type":"function","function":{"name":"lookup"}},{"type":"advisor_20260301","name":"advisor"}]}`, ""},
 		{"anthropic fallback", "anthropic", `{"fallbacks":["claude-haiku-4-5"]}`, "unsupported_model_fallback_pricing"},
 		{"nested audio", "gemini", `{"contents":[{"parts":[{"inlineData":{"mimeType":"audio/wav","data":"AA=="}}]}]}`, "unsupported_audio_tokens"},
 		{"custom function stays token priced", "openai", `{"tools":[{"type":"function","function":{"name":"lookup"}}]}`, ""},
@@ -176,17 +210,26 @@ func TestSanitizeAndMapHeaders_NoKeyLeakAndCorrectMapping(t *testing.T) {
 	}
 }
 
-func TestSanitizeAndMapHeaders_AzureRejectsBearerUntilAuthContractExists(t *testing.T) {
+func TestSanitizeAndMapHeaders_AzurePreservesDeclaredAuthScheme(t *testing.T) {
 	b := Base{Provider: "azure_openai"}
 	req, _ := http.NewRequest(http.MethodPost, "/x", nil)
-	if _, err := b.SanitizeAndMapHeaders(req.Context(), req, Credential{Key: "access-token", Scheme: "bearer"}, nil); err == nil {
-		t.Fatal("Azure bearer credential should fail closed")
-	}
-	if _, err := b.SanitizeAndMapHeaders(req.Context(), req, Credential{Key: "Bearer access-token"}, nil); err == nil {
-		t.Fatal("Azure bearer-shaped credential should fail closed")
-	}
-	if _, err := b.SanitizeAndMapHeaders(req.Context(), req, Credential{Key: "eyJheader.payload.signature"}, nil); err == nil {
-		t.Fatal("Azure JWT credential should fail closed")
+	for _, tc := range []struct {
+		credential           Credential
+		wantAPIKey, wantAuth string
+	}{
+		{Credential{Key: "access-token", Scheme: "bearer"}, "", "Bearer access-token"},
+		{Credential{Key: "eyJheader.payload.signature", Scheme: "bearer"}, "", "Bearer eyJheader.payload.signature"},
+		{Credential{Key: "provider-api-key", Scheme: "bearer"}, "", "Bearer provider-api-key"},
+		{Credential{Key: "eyJopaque-api-key"}, "eyJopaque-api-key", ""},
+		{Credential{Key: "Bearer opaque-api-key"}, "Bearer opaque-api-key", ""},
+	} {
+		out, err := b.SanitizeAndMapHeaders(req.Context(), req, tc.credential, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Get("api-key") != tc.wantAPIKey || out.Get("authorization") != tc.wantAuth {
+			t.Errorf("credential scheme %q: api-key=%q authorization=%q", tc.credential.Scheme, out.Get("api-key"), out.Get("authorization"))
+		}
 	}
 }
 
@@ -250,10 +293,16 @@ func TestSanitizeAndMapHeaders_AnthropicBearerSchemePreserved(t *testing.T) {
 	b := Base{Provider: "anthropic"}
 	req, _ := http.NewRequest(http.MethodPost, "/v1/messages", nil)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	req.Header.Set("anthropic-workspace-id", "wrkspc_test")
 
 	out, err := b.SanitizeAndMapHeaders(req.Context(), req, Credential{Key: "OAUTH-TOKEN", Scheme: "bearer"}, nil)
 	if err != nil {
 		t.Fatalf("sanitize: %v", err)
+	}
+	// A user OAuth token is org-scoped; the workspace the agent named must
+	// reach the provider or the call lands in a different workspace.
+	if got := out.Get("anthropic-workspace-id"); got != "wrkspc_test" {
+		t.Errorf("anthropic-workspace-id = %q, want wrkspc_test", got)
 	}
 	if got := out.Get("authorization"); got != "Bearer OAUTH-TOKEN" {
 		t.Errorf("authorization = %q, want Bearer OAUTH-TOKEN", got)

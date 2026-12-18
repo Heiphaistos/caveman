@@ -3,10 +3,11 @@ import assert from "node:assert";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createServer } from "node:net";
+import { connect as netConnect, createServer } from "node:net";
 import { createHmac } from "node:crypto";
+import { assertHidesChildWindows, assertHidesChildWindowsPython } from "./harness/hidden-window.mjs";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
 const fastNativeHook = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "native-hook-fast.js");
@@ -85,13 +86,84 @@ test("shrink-hook rewrites cargo test", async () => {
   assert.match(o.hookSpecificOutput.updatedInput.command, /shrink -- cargo test --all$/);
 });
 
-test("shrink-hook emits Codex allow + updatedInput for exec_command", async () => {
-  const out = await runHook({ tool_name: "exec_command", tool_input: { command: "git status" } });
-  assert.equal(out.code, 0, out.stderr);
-  const parsed = JSON.parse(out.stdout);
-  assert.equal(parsed.hookSpecificOutput.permissionDecision, "allow");
-  assert.match(parsed.hookSpecificOutput.updatedInput.command, /shrink -- git status$/);
+// Codex matches a saved approval against the command text itself
+// (`prefix_rule(pattern=["git", "add"], decision="allow")`), so rewriting the
+// command is what makes an already-approved one look new and get re-prompted
+// (#1037). The rewrite cannot be made rule-compatible either: it leads with the
+// resolved caveman/node path, which differs per machine and per install. Codex
+// shell tools therefore pass through untouched under every name they use.
+for (const tool_name of ["exec_command", "shell", "shell_command"]) {
+  test(`shrink-hook leaves a Codex command unrewritten (${tool_name})`, async () => {
+    // `git status` is on the shrink allowlist: a Bash event with it IS rewritten
+    // (asserted above), so this can only pass by the Codex branch declining.
+    const out = await runHook({ tool_name, tool_input: { command: "git status" } });
+    assert.equal(out.code, 0, out.stderr);
+    assert.equal(out.stdout, "", "a Codex tool event must reach the host byte-identical");
+  });
+}
+
+// Emitting permissionDecision:"allow" toward a host whose contract we have not
+// verified is the other half of #1037: if Codex ever honors it, caveman would be
+// auto-approving a shell command the user's `approval_policy` meant to gate.
+test("shrink-hook never emits an approval decision for a Codex tool event", async () => {
+  const out = await runHook({ tool_name: "exec_command", tool_input: { command: "git add -A" } });
+  assert.doesNotMatch(out.stdout, /permissionDecision/, "must not answer Codex's approval question");
 });
+
+// #1133: the Codex half of that argument was never applied to Claude Code, which
+// DOES honor permissionDecision. Answering "allow" on the user's behalf turns the
+// shrink rewrite — a compression decision — into a permission grant, for every
+// state-changing command the allowlist happens to accept. The hook compresses
+// output; it does not get a vote on whether the command may run.
+for (const command of ["git push --force origin main", "git reset --hard HEAD~3", "kubectl delete pod web", "aws s3 rm s3://bucket --recursive", "gh repo delete acme/site"]) {
+  test(`shrink-hook never grants permission for a Claude Bash event: ${command}`, async () => {
+    const out = await runHook({ tool_name: "Bash", tool_input: { command } });
+    assert.equal(out.code, 0, out.stderr);
+    if (out.stdout === "") return; // not rewritten at all is also fine
+    const o = JSON.parse(out.stdout);
+    assert.equal(o.hookSpecificOutput.permissionDecision, undefined,
+      "the shrink hook must leave the permission decision to the host");
+  });
+}
+
+// #1133: Claude replaces the WHOLE tool input with updatedInput, so a rewrite that
+// rebuilds the object from `command` alone silently drops timeout,
+// run_in_background and description — changing how the command runs, not just how
+// it is spelled. Every field the host sent must survive the rewrite untouched.
+test("shrink-hook preserves every other tool_input field through the rewrite", async () => {
+  const tool_input = {
+    command: "git status",
+    timeout: 120000,
+    run_in_background: true,
+    description: "check the worktree",
+  };
+  const out = await runHook({ tool_name: "Bash", tool_input });
+  assert.equal(out.code, 0, out.stderr);
+  const updated = JSON.parse(out.stdout).hookSpecificOutput.updatedInput;
+  assert.match(updated.command, /shrink -- git status$/, "the command itself is still rewritten");
+  for (const [key, value] of Object.entries(tool_input)) {
+    if (key === "command") continue;
+    assert.deepEqual(updated[key], value, `updatedInput must carry ${key} through unchanged`);
+  }
+});
+
+// #1133: the skip-pair guard reads tokens[0] and tokens[1] only, so any global
+// option before the subcommand walks straight past it. `git commit` is excluded
+// because it opens an editor and shrink captures output — `git -C . commit` opens
+// the same editor.
+for (const command of [
+  "git -C . commit -m wip",                        // → pair "git -C"
+  "git --no-pager commit -m wip",                  // → pair "git --no-pager"
+  "docker --context example exec example id",      // → pair "docker --context"
+  "kubectl -n prod exec web -- sh",                // → pair "kubectl -n"
+  "terraform -chdir=infra apply",                  // → pair "terraform -chdir=infra"
+]) {
+  test(`shrink-hook honors the skip pair behind a global option: ${command}`, async () => {
+    const out = await runHook({ tool_name: "Bash", tool_input: { command } });
+    assert.equal(out.code, 0, out.stderr);
+    assert.equal(out.stdout, "", `must not rewrite an excluded subcommand: ${command}`);
+  });
+}
 
 test("native-hook injects stable Core, stores bounded metadata, and emits no marker when proxy is off", async () => {
   const caveHome = mkdtempSync(join(tmpdir(), "cave-native-"));
@@ -382,7 +454,9 @@ test("native-hook normalizes prompt digest and exact tool output over local runt
     assert.equal(requests[5].event.type, "session.start");
     assert.equal(requests[6].event.type, "prompt.submit");
     assert.equal(requests[6].session.caveman_session_id, "gemini:gemini-8");
-    assert.equal(JSON.parse(geminiPrompt.stdout).hookSpecificOutput.additionalContext, "Caveman task contract (dynamic tail): policy=surgical-patch");
+    const geminiPromptOut = JSON.parse(geminiPrompt.stdout);
+    assert.equal(geminiPromptOut.hookSpecificOutput.hookEventName, "BeforeAgent", "Gemini hook output must emit Gemini's native hookEventName, not Claude's UserPromptSubmit");
+    assert.equal(geminiPromptOut.hookSpecificOutput.additionalContext, "Caveman task contract (dynamic tail): policy=surgical-patch");
     assert.equal(requests[7].event.type, "tool.after");
     assert.equal(Buffer.from(requests[7].tool.output, "base64").toString("utf8"), "gemini output");
     const ended = await runNativeHook("claude", {
@@ -508,6 +582,11 @@ test("record policy keeps native hooks and shrink byte-pass-through", { skip: pr
     const env = {
       ...process.env, HOME: caveHome, CAVEMAN_HOME: caveHome, CAVEMAN_NATIVE_MODE: "record", CAVEMAN_TELEMETRY: "0",
       CAVE_GATEWAY_URL: "http://127.0.0.1:1",
+      // This case owns only the runtime socket and intentionally has no proxy.
+      // SessionStart otherwise revives a real PATH-installed proxy, whose
+      // existing-socket probe connects/closes without a JSON hook request.
+      CAVEMAN_PROXY_BIN: join(caveHome, "missing-proxy"),
+      CAVEMAN_MCP_BIN: join(caveHome, "missing-mcp"),
     };
     const start = await runNativeHook("claude", { hook_event_name: "SessionStart", session_id: "record-1" }, env);
     assert.equal(start.code, 0, start.stderr);
@@ -729,58 +808,74 @@ writeFileSync(process.env.CAVE_WRAP_DUMP, JSON.stringify({ args, dir, hooks: dir
   assert.doesNotMatch(second.hooks, /shrink-hook/);
 });
 
-// ── Codex: current native PreToolUse hard tier ───────────────────────────────
-test("hooks install codex adds one native PreToolUse rewrite and preserves user hooks", async () => {
+// ── Codex: rewrite retired, entry still cleaned up ───────────────────────────
+// shrinkHook declines every Codex tool event since #1037, so installing the hook
+// would register a callback with no behavior and report a rewrite that never
+// happens. `hooks install codex` now installs nothing and says why.
+test("hooks install codex installs no rewrite and touches no user file", async () => {
   const home = mkdtempSync(join(tmpdir(), "cave-home-"));
   const caveDir = mkdtempSync(join(tmpdir(), "cave-dot-"));
   const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: caveDir };
   mkdirSync(join(home, ".codex"), { recursive: true });
-  writeFileSync(join(home, ".codex", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [
+  const before = JSON.stringify({ hooks: { PreToolUse: [
     { hooks: [{ type: "command", command: "my-hook" }] },
-  ] } }, null, 2));
+  ] } }, null, 2);
+  writeFileSync(join(home, ".codex", "hooks.json"), before);
 
-  await runCli(["hooks", "install", "codex"], env);
-  await runCli(["hooks", "install", "codex"], env);
+  const out = await runCli(["hooks", "install", "codex"], env);
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stderr, /#1037/, "must say why there is no rewrite");
+  assert.match(out.stderr, /caveman shrink -- <cmd>/, "must point at the manual path");
 
-  const hooks = JSON.parse(readFileSync(join(home, ".codex", "hooks.json"), "utf8")).hooks.PreToolUse;
-  assert.equal(hooks.filter((entry) => JSON.stringify(entry).includes("shrink-hook")).length, 1);
-  assert.ok(hooks.some((entry) => JSON.stringify(entry).includes("my-hook")));
-  assert.ok(existsSync(join(caveDir, "hooks", "codex.json")), "a marker must be written");
+  assert.equal(readFileSync(join(home, ".codex", "hooks.json"), "utf8"), before, "user's hooks.json must be byte-identical");
+  assert.ok(!existsSync(join(caveDir, "hooks", "codex.json")), "no marker for a hook that was not installed");
 });
 
-test("hooks install codex creates hooks.json when absent", async () => {
+test("hooks install codex does not create hooks.json when absent", async () => {
   const home = mkdtempSync(join(tmpdir(), "cave-home-"));
   const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")) };
   const out = await runCli(["hooks", "install", "codex"], env);
   assert.equal(out.code, 0, out.stderr);
-  assert.ok(existsSync(join(home, ".codex", "hooks.json")));
+  assert.ok(!existsSync(join(home, ".codex", "hooks.json")), "must not create a config file to hold a dead hook");
 });
 
-test("hooks uninstall codex removes only Caveman hook", async () => {
+// Migration: an older caveman DID install this entry, so uninstall has to keep
+// removing it. Seeded directly rather than via `hooks install`, which no longer
+// writes it — otherwise this test would silently stop covering the upgrade path.
+test("hooks uninstall codex still removes a legacy shrink-hook entry", async () => {
   const home = mkdtempSync(join(tmpdir(), "cave-home-"));
   const caveDir = mkdtempSync(join(tmpdir(), "cave-dot-"));
   const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: caveDir };
   mkdirSync(join(home, ".codex"), { recursive: true });
   writeFileSync(join(home, ".codex", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [
     { hooks: [{ type: "command", command: "keep-me" }] },
+    { hooks: [{ type: "command", command: "/usr/local/bin/caveman shrink-hook" }] },
   ] } }, null, 2));
 
-  await runCli(["hooks", "install", "codex"], env);
   await runCli(["hooks", "uninstall", "codex"], env);
 
   const hooks = JSON.parse(readFileSync(join(home, ".codex", "hooks.json"), "utf8")).hooks.PreToolUse;
   assert.ok(hooks.some((entry) => JSON.stringify(entry).includes("keep-me")));
-  assert.ok(!hooks.some((entry) => JSON.stringify(entry).includes("shrink-hook")));
-  assert.ok(!existsSync(join(caveDir, "hooks", "codex.json")), "the marker must be removed");
+  assert.ok(!hooks.some((entry) => JSON.stringify(entry).includes("shrink-hook")), "the legacy entry must be cleaned up");
 });
 
 // ── opencode: plugin (hard tier, real RTK parity) ────────────────────────────
 // opencode CAN deterministically rewrite a command (a plugin's tool.execute.before
 // mutates output.args.command), so caveman ships a plugin file.
+function isolatedOpencodePath(home) {
+  const bin = join(home, "bin");
+  const runtimeBin = join(home, "runtime-bin");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(runtimeBin, { recursive: true });
+  symlinkSync(process.execPath, join(runtimeBin, "node"));
+  return { bin, path: `${bin}${delimiter}${runtimeBin}${delimiter}/usr/bin${delimiter}/bin` };
+}
+
 test("hooks install opencode writes a plugin, uninstall removes it", async () => {
   const home = mkdtempSync(join(tmpdir(), "cave-home-"));
   const caveDir = mkdtempSync(join(tmpdir(), "cave-dot-"));
-  const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: caveDir };
+  const { path } = isolatedOpencodePath(home);
+  const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: caveDir, PATH: path };
 
   await runCli(["hooks", "install", "opencode"], env);
   const plugin = join(home, ".config", "opencode", "plugins", "caveman-shrink.js");
@@ -788,6 +883,7 @@ test("hooks install opencode writes a plugin, uninstall removes it", async () =>
   const src = readFileSync(plugin, "utf8");
   assert.match(src, /tool\.execute\.before/, "the plugin must hook tool.execute.before");
   assert.match(src, /caveman:shrink-plugin/, "the plugin must carry our marker");
+  assertHidesChildWindows(src, "opencode shrink plugin");
   assert.ok(existsSync(join(caveDir, "hooks", "opencode.json")), "a marker must be written");
 
   await runCli(["hooks", "uninstall", "opencode"], env);
@@ -825,6 +921,7 @@ test("hooks install hermes writes marker-fenced plugin files, idempotent, and un
   assert.match(init, /# >>> caveman:shrink-plugin/, "plugin code must carry begin marker");
   assert.match(init, /# <<< caveman:shrink-plugin/, "plugin code must carry end marker");
   assert.match(init, /register_hook\("transform_terminal_output"/, "plugin must register Hermes terminal-output hook");
+  assertHidesChildWindowsPython(init, "hermes shrink plugin");
   assert.match(init, /"shrink", "--stdin"/, "plugin must pipe output through caveman shrink --stdin");
   assert.match(manifest, /# >>> caveman:shrink-plugin/, "manifest must carry marker");
   assert.match(manifest, /provides_hooks:\n  - transform_terminal_output/, "manifest must declare the hook");
@@ -840,6 +937,47 @@ test("hooks install hermes writes marker-fenced plugin files, idempotent, and un
   const after = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
   assert.ok(!after.includes("caveman:hermes-plugin-enable"), "uninstall must remove the enable marker block");
   assert.ok(!existsSync(join(caveDir, "hooks", "hermes.json")), "uninstall must drop the hook marker");
+});
+
+// #1405 sibling: enableHermesPluginInConfig is the second writer into the
+// user's ~/.hermes/config.yaml and carried the same fixed four-space insert.
+// Hermes writes two-space sequence items, so the entry landed one level deeper
+// than its siblings — "expected <block end>, but found '-'".
+test("hooks install hermes joins an existing two-space plugins.enabled list", async () => {
+  const home = mkdtempSync(join(tmpdir(), "cave-home-"));
+  const hermesHome = mkdtempSync(join(tmpdir(), "cave-hermes-"));
+  const env = { ...process.env, NO_COLOR: "1", HOME: home, HERMES_HOME: hermesHome, CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")) };
+  const configPath = join(hermesHome, "config.yaml");
+  writeFileSync(configPath, ["plugins:", "  enabled:", "  - herdr-agent-state", "_config_version: 52", ""].join("\n"));
+
+  await runCli(["hooks", "install", "hermes"], env);
+  // Twice: the existing idempotency test covers a four-space list only, and
+  // this writer is the one that now reads the sibling indent.
+  await runCli(["hooks", "install", "hermes"], env);
+  const lines = readFileSync(configPath, "utf8").split("\n");
+  const enabledAt = lines.indexOf("  enabled:");
+  assert.ok(enabledAt > 0, lines.join("\n"));
+  const indents = [];
+  for (let i = enabledAt + 1; i < lines.length; i++) {
+    const item = lines[i].match(/^(\s+)- \S/);
+    if (item) { indents.push(item[1].length); continue; }
+    if (/^\s*#/.test(lines[i]) || lines[i].trim() === "") continue;
+    break;
+  }
+  assert.deepEqual(indents, [2, 2], `entry must join its two-space siblings:\n${lines.join("\n")}`);
+  assert.match(readFileSync(configPath, "utf8"), /^  - caveman_shrink$/m);
+  assert.match(readFileSync(configPath, "utf8"), /^_config_version: 52$/m);
+  const after = readFileSync(configPath, "utf8");
+  assert.equal((after.match(/- caveman_shrink/g) || []).length, 1, "entry must stay idempotent");
+  assert.equal((after.match(/caveman:hermes-plugin-enable/g) || []).length, 2, "markers must stay idempotent");
+
+  // A four-space list keeps taking four spaces — no regression for the shape
+  // the older fixtures use.
+  const deep = mkdtempSync(join(tmpdir(), "cave-hermes-deep-"));
+  const deepEnv = { ...env, HERMES_HOME: deep, CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")) };
+  writeFileSync(join(deep, "config.yaml"), ["plugins:", "  enabled:", "    - keep_plugin", ""].join("\n"));
+  await runCli(["hooks", "install", "hermes"], deepEnv);
+  assert.match(readFileSync(join(deep, "config.yaml"), "utf8"), /^    - caveman_shrink$/m);
 });
 
 // ── OpenClaw: plugin (hard tier, tool_result_persist) ───────────────────────
@@ -867,6 +1005,7 @@ test("hooks install openclaw writes plugin package and config; uninstall removes
   const source = readFileSync(join(pluginDir, "index.mjs"), "utf8");
   assert.match(source, /tool_result_persist/, "OpenClaw plugin must use the verified persist hook");
   assert.match(source, /caveman:openclaw-shrink-plugin/, "plugin source must carry the Caveman ownership marker");
+  assertHidesChildWindows(source, "openclaw shrink plugin");
 
   const cfg = JSON.parse(readFileSync(configPath, "utf8"));
   assert.equal(cfg.theme, "midnight", "unrelated config must be preserved");
@@ -951,7 +1090,8 @@ for (const original of ["[]", "\"a string\"", "42", "{ not json"]) {
 // the real shrink decision.
 test("the generated opencode plugin rewrites a noisy bash command and is byte-safe otherwise", async () => {
   const home = mkdtempSync(join(tmpdir(), "cave-home-"));
-  const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")) };
+  const { path } = isolatedOpencodePath(home);
+  const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")), PATH: path };
   await runCli(["hooks", "install", "opencode"], env);
   const plugin = join(home, ".config", "opencode", "plugins", "caveman-shrink.js");
   assert.ok(existsSync(plugin), "plugin must exist");
@@ -979,6 +1119,132 @@ test("the generated opencode plugin rewrites a noisy bash command and is byte-sa
   const o4 = { args: { command: "" } };
   await before({ tool: "bash" }, o4);
   assert.equal(o4.args.command, "", "an empty command must be left unchanged");
+});
+
+// ── #1445: the shrink plugin must load on the host major that is installed ───
+// OpenCode 2 replaced the plugin API: its loader requires `default: { id, …}`
+// with an effect/setup function and REJECTS a bare V1 hook map
+// ("Plugin must export a default definition with an id and an effect or setup
+// function"). The shrink plugin was V1-only — one named `CavemanShrink` export
+// — so on an OpenCode 2 host it never loaded, while the installer still
+// printed "command-output rewrite hook installed". `caveman enable opencode`
+// already solves this for the native plugin by generating per detected major;
+// the shrink plugin now shares that same decision.
+function opencodeFixture(version) {
+  const home = mkdtempSync(join(tmpdir(), "cave-home-"));
+  const { bin, path } = isolatedOpencodePath(home);
+  if (version) {
+    writeFileSync(join(bin, "opencode"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo '${version}'; fi\n`, { mode: 0o755 });
+  }
+  return {
+    home,
+    env: {
+      ...process.env,
+      NO_COLOR: "1",
+      HOME: home,
+      USERPROFILE: home,
+      CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")),
+      PATH: path,
+    },
+    plugin: join(home, ".config", "opencode", "plugins", "caveman-shrink.js"),
+  };
+}
+
+// A V2 ctx records the hook the plugin registers so the test can drive it.
+function v2Context() {
+  const hooks = new Map();
+  return {
+    ctx: { tool: { hook: async (name, fn) => void hooks.set(name, fn) } },
+    before: () => hooks.get("execute.before"),
+  };
+}
+
+test("the opencode shrink plugin exports an OpenCode 2 default definition and rewrites through it", async () => {
+  const fx = opencodeFixture("opencode 2.2.5");
+  await runCli(["hooks", "install", "opencode"], fx.env);
+  assert.ok(existsSync(fx.plugin), "the plugin must be written");
+
+  const mod = await import(pathToFileURL(fx.plugin).href);
+  // The loader's own requirement: a default definition with an id and setup.
+  assert.equal(typeof mod.default, "object", "OpenCode 2 needs a default export");
+  assert.ok(mod.default, "the default export must not be null");
+  assert.equal(typeof mod.default.id, "string", "the default definition needs an id");
+  assert.ok(mod.default.id, "the id must not be empty");
+  assert.equal(typeof mod.default.setup, "function", "the default definition needs a setup function");
+
+  const { ctx, before } = v2Context();
+  await mod.default.setup(ctx);
+  const hook = before();
+  assert.equal(typeof hook, "function", "setup must register a tool execute.before hook");
+
+  // V2 renamed the shell tool to "shell" and passes event.input (not output.args).
+  const shell = { tool: "shell", input: { command: "git status" } };
+  await hook(shell);
+  assert.match(shell.input.command, /shrink -- git status$/, "a noisy command must be rewritten under V2");
+
+  // V1's "bash" name still works, and a non-shell tool is never touched.
+  const bash = { tool: "bash", input: { command: "git status" } };
+  await hook(bash);
+  assert.match(bash.input.command, /shrink -- git status$/, "the V1 tool name must still rewrite");
+
+  const read = { tool: "read", input: { command: "git status" } };
+  await hook(read);
+  assert.equal(read.input.command, "git status", "a non-shell tool must be left unchanged");
+
+  // byte-safe: a declined command passes through untouched.
+  const piped = { tool: "shell", input: { command: "git status | head" } };
+  await hook(piped);
+  assert.equal(piped.input.command, "git status | head", "a non-eligible command must be left unchanged");
+});
+
+// An unreadable version is evidence of neither major, so the one file both
+// hosts load is written: V1's hook map behind `default.server` for OpenCode
+// 1.4+, and the V2 { id, setup } beside it — the same rule the native plugin
+// already uses for an unknown or doubled major.
+test("an undetectable opencode major gets a shrink plugin both majors load", async () => {
+  const fx = opencodeFixture(null);
+  await runCli(["hooks", "install", "opencode"], fx.env);
+  const mod = await import(pathToFileURL(fx.plugin).href);
+  assert.equal(typeof mod.CavemanShrink, "function", "OpenCode 1.x still needs the named hook map");
+  assert.equal(typeof mod.default?.setup, "function", "OpenCode 2 still needs default.setup");
+  assert.equal(typeof mod.default?.server, "function", "OpenCode 1.4+ loads the V1 map through default.server");
+  assert.equal(mod.default.server, mod.CavemanShrink, "default.server must be the same hook map");
+});
+
+// #1441: OpenCode reads OPENCODE_CONFIG_DIR as its config root when set. The
+// CLI's root helper skipped it, so `hooks install opencode` reported the hook
+// installed while writing the plugin into the unselected XDG root.
+test("hooks install opencode honors OPENCODE_CONFIG_DIR", async () => {
+  const fx = opencodeFixture("opencode 2.2.5");
+  const selected = join(mkdtempSync(join(tmpdir(), "cave-oc-sel-")), "selected");
+  const env = { ...fx.env, OPENCODE_CONFIG_DIR: selected };
+
+  await runCli(["hooks", "install", "opencode"], env);
+  const chosen = join(selected, "plugins", "caveman-shrink.js");
+  assert.ok(existsSync(chosen), "the plugin must be written under OPENCODE_CONFIG_DIR");
+  assert.ok(!existsSync(fx.plugin), "nothing may be written to the unselected XDG root");
+
+  // Uninstall must find it in the same place it was installed.
+  await runCli(["hooks", "uninstall", "opencode"], env);
+  assert.ok(!existsSync(chosen), "uninstall must remove the plugin from the selected root");
+});
+
+test("an empty OPENCODE_CONFIG_DIR keeps the default opencode root", async () => {
+  const fx = opencodeFixture("opencode 2.2.5");
+  await runCli(["hooks", "install", "opencode"], { ...fx.env, OPENCODE_CONFIG_DIR: "   " });
+  assert.ok(existsSync(fx.plugin), "an unset-equivalent value must keep the default root");
+});
+
+test("an opencode 1.x host keeps the V1 shrink hook map", async () => {
+  const fx = opencodeFixture("opencode 1.19.5");
+  await runCli(["hooks", "install", "opencode"], fx.env);
+  const mod = await import(pathToFileURL(fx.plugin).href);
+  const hooks = await mod.CavemanShrink();
+  const before = hooks["tool.execute.before"];
+  assert.equal(typeof before, "function", "V1 must keep its tool.execute.before hook");
+  const o = { args: { command: "git status" } };
+  await before({ tool: "bash" }, o);
+  assert.match(o.args.command, /shrink -- git status$/, "V1 must still rewrite");
 });
 
 // ── Gemini: shrink-hook emits Gemini's override shape (not Claude's) ──────────
@@ -1066,7 +1332,7 @@ test("wrap gemini is zero-commit until a temp native extension exists", async ()
   assert.ok(!existsSync(join(home2, ".gemini", "settings.json")), "shrink:false must not install the hook");
 });
 
-test("hooks install labels Claude and current Codex as hard rewrites", async () => {
+test("hooks install labels Claude a hard rewrite and claims none for Codex", async () => {
   const mk = () => ({ ...process.env, NO_COLOR: "1", HOME: mkdtempSync(join(tmpdir(), "cave-home-")), CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")) });
 
   const hard = await runCli(["hooks", "install", "claude"], mk());
@@ -1074,9 +1340,13 @@ test("hooks install labels Claude and current Codex as hard rewrites", async () 
   assert.doesNotMatch(hard.stderr, /model nudge/, "a hard install must not be called a nudge");
   assert.match(hard.stderr, /auto-shrunk/, "hard footer claims auto-shrink");
 
+  // Codex rewrites nothing since #1037, so neither the per-agent line nor the
+  // footer may promise one — the footer is what a codex-only run actually reads.
   const codex = await runCli(["hooks", "install", "codex"], mk());
-  assert.match(codex.stderr, /rewrite hook installed/);
-  assert.match(codex.stderr, /auto-shrunk/);
+  assert.doesNotMatch(codex.stderr, /rewrite hook installed/);
+  assert.doesNotMatch(codex.stderr, /auto-shrunk/);
+  assert.doesNotMatch(codex.stderr, /model nudge/, "nothing was installed, so nothing nudges either");
+  assert.match(codex.stderr, /no command-output rewrite/);
 });
 
 // ── hooks install with no agent: fan out to every hookable agent on PATH ───────
@@ -1092,9 +1362,13 @@ test("hooks install (no agent) installs for every hookable agent detected on PAT
   const out = await runCli(["hooks", "install"], env);
   assert.equal(out.code, 0, out.stderr);
   assert.ok(existsSync(join(home, ".claude", "settings.json")), "claude (hard) hook installed");
-  assert.ok(existsSync(join(home, ".codex", "hooks.json")), "codex native hook installed");
   assert.ok(existsSync(join(home, ".config", "opencode", "plugins", "caveman-shrink.js")), "opencode (hard) plugin installed");
-  for (const id of ["claude", "codex", "opencode"]) assert.ok(existsSync(join(caveDir, "hooks", `${id}.json`)), `${id} marker written`);
+  for (const id of ["claude", "opencode"]) assert.ok(existsSync(join(caveDir, "hooks", `${id}.json`)), `${id} marker written`);
+  // Codex is detected and reported, but its rewrite is retired (#1037): a fan-out
+  // must not quietly write a dead hook into a host it just told the user it skipped.
+  assert.match(out.stderr, /no command-output rewrite/, "codex is reported, not silently skipped");
+  assert.ok(!existsSync(join(home, ".codex", "hooks.json")), "no dead codex hook from a fan-out");
+  assert.ok(!existsSync(join(caveDir, "hooks", "codex.json")), "codex marker not written");
   assert.ok(!existsSync(join(caveDir, "hooks", "aider.json")), "aider (no surface) is skipped — no marker");
 });
 
@@ -1133,8 +1407,12 @@ test("hooks directive coexists with native Codex hook and removes only its own b
   const env = { ...process.env, NO_COLOR: "1", HOME: home, CAVEMAN_HOME: caveDir };
   mkdirSync(join(home, ".codex"), { recursive: true });
   writeFileSync(join(home, ".codex", "AGENTS.md"), "# My rules\n");
+  // A legacy shrink-hook entry, as an older caveman installed it (#1037 retired the
+  // install, not the file): directives must leave it exactly where it is.
+  writeFileSync(join(home, ".codex", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [
+    { hooks: [{ type: "command", command: "/usr/local/bin/caveman shrink-hook" }] },
+  ] } }, null, 2));
 
-  await runCli(["hooks", "install", "codex"], env);
   const out = await runCli(["hooks", "install", "--directive", "exploration-offload-directive", "codex"], env);
   assert.equal(out.code, 0, out.stderr);
   assert.match(out.stderr, /directive 'exploration-offload-directive' added/, "install must announce itself");
@@ -1311,5 +1589,133 @@ test("prototype-key directive ids fail closed", async () => {
     const out = await runCli(["hooks", "install", "--directive", id, "codex"], env);
     assert.notEqual(out.code, 0, `prototype key '${id}' must be rejected`);
     assert.match(out.stderr, /unknown directive/);
+  }
+});
+
+// Pi's rewrite surface is the native extension: `hooks install pi` must point
+// at `caveman enable pi` and exit 0 — never the silent exit-1 that turned the
+// whole multi-agent install red whenever `pi` sat on PATH.
+test("hooks install/uninstall pi point at the native extension and exit 0", async () => {
+  const env = { ...process.env, NO_COLOR: "1", HOME: mkdtempSync(join(tmpdir(), "cave-home-")), CAVEMAN_HOME: mkdtempSync(join(tmpdir(), "cave-dot-")) };
+  const install = await runCli(["hooks", "install", "pi"], env);
+  assert.equal(install.code, 0, install.stderr);
+  assert.match(install.stderr, /native extension.*caveman enable pi/);
+  const uninstall = await runCli(["hooks", "uninstall", "pi"], env);
+  assert.equal(uninstall.code, 0, uninstall.stderr);
+  assert.match(uninstall.stderr, /caveman disable pi/);
+});
+
+// Mid-session heal: native routing points every turn at the local proxy, but a
+// wrap-owned proxy idle-exits after its wrap dies, leaving plain sessions on
+// ConnectionRefused with only SessionStart able to restart it. A prompt that
+// finds the runtime socket dead must revive the proxy before the turn's API call.
+test("fast native-hook revives a dead local proxy at prompt time", { skip: process.platform === "win32" }, async () => {
+  const caveHome = mkdtempSync(join(tmpdir(), "cave-native-revive-"));
+  const probe = createServer(() => {});
+  await new Promise((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", resolve);
+  });
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  const bin = join(caveHome, "bin");
+  mkdirSync(bin, { recursive: true });
+  const pidFile = join(caveHome, "stub-proxy.pid");
+  const stub = join(bin, "caveman-proxy");
+  writeFileSync(stub, `#!/usr/bin/env node
+const net = require("node:net");
+const fs = require("node:fs");
+const [host, port] = process.env.CAVEMAN_LISTEN.split(":");
+const server = net.createServer(() => {});
+server.listen(Number(port), host, () => fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)));
+`, { mode: 0o755 });
+  const env = {
+    ...process.env, HOME: caveHome, CAVEMAN_HOME: caveHome, CAVEMAN_TELEMETRY: "0",
+    CAVEMAN_PROXY_BIN: stub, CAVEMAN_MCP_BIN: join(caveHome, "missing-mcp"),
+    CAVE_GATEWAY_URL: `http://127.0.0.1:${port}`,
+  };
+  try {
+    const out = await runFastNativeHook("claude", {
+      hook_event_name: "UserPromptSubmit", session_id: "revive-1", prompt: "hello again",
+    }, env);
+    assert.equal(out.code, 0, out.stderr);
+    // startWrapProxy returns once the port listens; the stub writes its pidfile
+    // in the same listen callback, so allow a brief settle on loaded machines.
+    for (let i = 0; i < 20 && !existsSync(pidFile); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(existsSync(pidFile), "prompt-time hook must restart the dead local proxy");
+    await new Promise((resolve, reject) => {
+      const conn = netConnect({ host: "127.0.0.1", port, timeout: 1000 });
+      conn.on("connect", () => { conn.destroy(); resolve(); });
+      conn.on("error", reject);
+      conn.on("timeout", () => { conn.destroy(); reject(new Error("revived proxy not listening")); });
+    });
+  } finally {
+    try { process.kill(Number(readFileSync(pidFile, "utf8"))); } catch { /* already gone */ }
+  }
+});
+
+// Signing in stores the Cloud's gateway for Cloud calls; only an explicit
+// choice (managedGateway) makes it the agent traffic target the hook guards.
+test("fast native-hook ignores a gateway stored by login alone", { skip: process.platform === "win32" }, async () => {
+  for (const managed of [false, true]) {
+    const caveHome = mkdtempSync(join(tmpdir(), "cave-native-login-gw-"));
+    const probe = createServer(() => {});
+    await new Promise((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", resolve);
+    });
+    const port = probe.address().port;
+    await new Promise((resolve) => probe.close(resolve));
+    const log = join(caveHome, "listen.log");
+    const pidFile = join(caveHome, "stub-proxy.pid");
+    const stub = join(caveHome, "caveman-proxy");
+    writeFileSync(stub, `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(log)}, process.env.CAVEMAN_LISTEN + "\\n");
+const [host, port] = process.env.CAVEMAN_LISTEN.split(":");
+require("node:net").createServer(() => {}).listen(Number(port), host, () => fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)));
+`, { mode: 0o755 });
+    writeFileSync(join(caveHome, "cloud.json"), JSON.stringify({ gatewayUrl: `http://127.0.0.1:${port}`, ...(managed ? { managedGateway: true } : {}) }));
+    const env = { ...process.env, HOME: caveHome, CAVEMAN_HOME: caveHome, CAVEMAN_TELEMETRY: "0", CAVEMAN_PROXY_BIN: stub, CAVEMAN_MCP_BIN: join(caveHome, "missing-mcp") };
+    delete env.CAVE_GATEWAY_URL;
+    try {
+      const out = await runFastNativeHook("claude", { hook_event_name: "UserPromptSubmit", session_id: `login-gw-${managed}`, prompt: "hi" }, env);
+      assert.equal(out.code, 0, out.stderr);
+      for (let i = 0; managed && i < 20 && !existsSync(log); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+      const listened = existsSync(log) ? readFileSync(log, "utf8") : "";
+      if (managed) assert.match(listened, new RegExp(`127\\.0\\.0\\.1:${port}`), "a chosen loopback gateway is the one revived");
+      else assert.doesNotMatch(listened, new RegExp(`:${port}\\b`), "a login-only gatewayUrl is not the traffic target");
+    } finally {
+      try { process.kill(Number(readFileSync(pidFile, "utf8"))); } catch { /* never started */ }
+    }
+  }
+});
+
+// Reviewer finding: the delegate trigger is the gateway PORT, not the runtime
+// socket. Proxy-up/socket-down states (record pass-through, slow runtime) must
+// keep the zero-spawn fast path and still record fallback evidence.
+test("fast native-hook stays spawn-free while the proxy port is alive", { skip: process.platform === "win32" }, async () => {
+  const caveHome = mkdtempSync(join(tmpdir(), "cave-native-nospawn-"));
+  const gate = createServer(() => {});
+  await new Promise((resolve, reject) => {
+    gate.once("error", reject);
+    gate.listen(0, "127.0.0.1", resolve);
+  });
+  const port = gate.address().port;
+  const marker = join(caveHome, "stub-invoked");
+  const stub = join(caveHome, "caveman-proxy");
+  writeFileSync(stub, `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+  try {
+    const out = await runFastNativeHook("claude", {
+      hook_event_name: "UserPromptSubmit", session_id: "nospawn-1", prompt: "hello",
+    }, {
+      ...process.env, HOME: caveHome, CAVEMAN_HOME: caveHome, CAVEMAN_TELEMETRY: "0",
+      CAVEMAN_PROXY_BIN: stub, CAVE_GATEWAY_URL: `http://127.0.0.1:${port}`,
+    });
+    assert.equal(out.code, 0, out.stderr);
+    assert.equal(existsSync(marker), false, "live proxy port must not trigger a revive spawn");
+    assert.ok(existsSync(join(caveHome, "runtime", "native-events.jsonl")), "dead runtime must still record fallback evidence");
+  } finally {
+    await new Promise((resolve) => gate.close(resolve));
   }
 });

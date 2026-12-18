@@ -9,7 +9,7 @@ const path = require('path');
 const os   = require('os');
 const assert = require('assert');
 
-const { patchFrontmatterModel, resolvePluginRoot, applyOverrides, AGENT_ENV_MAP } =
+const { patchFrontmatterModel, resolvePluginRoot, applyOverrides, insideGitWorkTree, AGENT_ENV_MAP } =
   require('../src/hooks/cavecrew-model-overrides');
 
 let passed = 0;
@@ -281,6 +281,125 @@ test('body content preserved after model patch', () => {
 });
 
 // ── Summary ────────────────────────────────────────────────────────────────
+
+
+// ── source checkout guard ──────────────────────────────────────────────────
+// resolvePluginRoot returns the REPO ROOT when this hook runs from a clone, so
+// every SessionStart used to rewrite tracked agents/*.md and dirty the working
+// tree just from opening the repo.
+console.log('\nsource checkout guard');
+
+test('a plugin root inside a git work tree is left untouched', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cavecrew-git-'));
+  fs.mkdirSync(path.join(root, '.git'));
+  fs.mkdirSync(path.join(root, 'agents'));
+  const file = AGENT_ENV_MAP[0].file;
+  const target = path.join(root, file);
+  const before = '---\nname: x\nmodel: haiku\n---\nbody\n';
+  fs.writeFileSync(target, before);
+
+  applyOverrides(root, { [AGENT_ENV_MAP[0].envVar]: 'opus' });
+
+  assert.strictEqual(fs.readFileSync(target, 'utf8'), before,
+    'overrides rewrote tracked source in a git checkout');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('a plugin root with no git above it still gets overrides', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cavecrew-nogit-'));
+  fs.mkdirSync(path.join(root, 'agents'));
+  const file = AGENT_ENV_MAP[0].file;
+  const target = path.join(root, file);
+  fs.writeFileSync(target, '---\nname: x\nmodel: haiku\n---\nbody\n');
+
+  applyOverrides(root, { [AGENT_ENV_MAP[0].envVar]: 'opus' });
+
+  assert.ok(/^model: opus$/m.test(fs.readFileSync(target, 'utf8')),
+    'override did not apply outside a git work tree');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('insideGitWorkTree walks up to an ancestor .git', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cavecrew-ancestor-'));
+  fs.mkdirSync(path.join(root, '.git'));
+  const nested = path.join(root, 'a', 'b', 'c');
+  fs.mkdirSync(nested, { recursive: true });
+  assert.strictEqual(insideGitWorkTree(nested), true);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+// ── Unicode line-break rejection in patchFrontmatterModel ─────────────────
+
+console.log('\nUnicode line-break rejection\n');
+
+test('U+2028 LINE SEPARATOR in model value is rejected', () => {
+  const out = patchFrontmatterModel(REVIEWER_FM, 'son net');
+  assert.strictEqual(out, REVIEWER_FM, 'U+2028 in value should leave file unchanged');
+});
+
+test('U+2029 PARAGRAPH SEPARATOR in model value is rejected', () => {
+  const out = patchFrontmatterModel(REVIEWER_FM, 'son net');
+  assert.strictEqual(out, REVIEWER_FM, 'U+2029 in value should leave file unchanged');
+});
+
+test('U+0085 NEL in model value is rejected', () => {
+  const out = patchFrontmatterModel(REVIEWER_FM, 'son\u0085net');
+  assert.strictEqual(out, REVIEWER_FM, 'U+0085 in value should leave file unchanged');
+});
+
+// ── symlink refusal in applyOverrides ─────────────────────────────────────
+
+console.log('\nsymlink refusal\n');
+
+test('applyOverrides does not write through a symlinked agent file', () => {
+  if (process.platform === 'win32') { passed++; console.log('  ✓ (skipped on Windows)'); return; }
+  withTmpPlugin((root, agentsDir) => {
+    const real = path.join(agentsDir, 'real-reviewer.md');
+    const link = path.join(agentsDir, 'cavecrew-reviewer.md');
+    fs.writeFileSync(real, REVIEWER_FM, 'utf8');
+    fs.symlinkSync(real, link);
+    applyOverrides(root, { CAVECREW_REVIEWER_MODEL: 'sonnet' });
+    // The real file must be untouched; the symlink still points there.
+    assert.strictEqual(fs.readFileSync(real, 'utf8'), REVIEWER_FM,
+      'symlink target was overwritten');
+  });
+});
+
+// ── atomic write leaves no temp file on success ───────────────────────────
+
+console.log('\natomic write\n');
+
+test('applyOverrides leaves no .caveman-tmp-* file after a successful write', () => {
+  withTmpPlugin((root, agentsDir) => {
+    fs.writeFileSync(path.join(agentsDir, 'cavecrew-reviewer.md'), REVIEWER_FM, 'utf8');
+    applyOverrides(root, { CAVECREW_REVIEWER_MODEL: 'sonnet' });
+    const leftovers = fs.readdirSync(agentsDir).filter((f) => f.includes('.caveman-tmp-'));
+    assert.deepEqual(leftovers, [], 'temp file not cleaned up: ' + leftovers.join(', '));
+  });
+});
+
+test('applyOverrides removes the staged temp file when the rename fails', () => {
+  withTmpPlugin((root, agentsDir) => {
+    const agentPath = path.join(agentsDir, 'cavecrew-reviewer.md');
+    fs.writeFileSync(agentPath, REVIEWER_FM, 'utf8');
+    // A rename can fail for reasons the hook cannot control: on Windows an
+    // open handle on the target gives EPERM, and a read-only parent gives
+    // EACCES. applyOverrides swallows it (it must never block session start),
+    // so the staged file has to be cleaned up on the way out or it
+    // accumulates one copy per pid in the user's plugin directory.
+    const realRename = fs.renameSync;
+    fs.renameSync = () => { const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; };
+    try {
+      applyOverrides(root, { CAVECREW_REVIEWER_MODEL: 'sonnet' });
+    } finally {
+      fs.renameSync = realRename;
+    }
+    const leftovers = fs.readdirSync(agentsDir).filter((f) => f.includes('.caveman-tmp-'));
+    assert.deepEqual(leftovers, [], 'staged temp file left behind: ' + leftovers.join(', '));
+    assert.strictEqual(fs.readFileSync(agentPath, 'utf8'), REVIEWER_FM,
+      'original agent file must survive a failed rename unchanged');
+  });
+});
 
 console.log('');
 if (failed === 0) {

@@ -1,12 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { isolatedCliEnv, runCli } from "./_cli.mjs";
+
+const AGENTS = JSON.parse(
+  readFileSync(new URL("../../../agents/agents.json", import.meta.url), "utf8"),
+).agents;
+const visibleAgents = AGENTS.slice(0, 8).map((agent) => agent.id);
+const hiddenAgentCount = AGENTS.length - visibleAgents.length;
+const renderedAgentList = `${visibleAgents.join(" | ")}${
+  hiddenAgentCount > 0 ? ` | +${hiddenAgentCount} more — caveman run` : ""
+}`;
 
 const HELP = `caveman
 
 run
-  caveman <agent>        run an agent on the layer  (aider | claude | codex | gemini | hermes | openclaw | opencode)
+  caveman <agent>        run an agent on the layer  (${renderedAgentList})
   caveman run -- <cmd>   run anything else on the layer
 
 understand
@@ -14,7 +24,7 @@ understand
   caveman status         what the layer did today
 
 connect
-  caveman login          free · 1 seat · no card
+  caveman login          free account
 
 more
   caveman tools          local, no account   ·  caveman help tools
@@ -30,6 +40,19 @@ test("bare caveman and --help render byte-equal compact fixture", async () => {
     assert.equal(flag.code, 0, flag.stderr);
     assert.equal(bare.stdout, HELP);
     assert.equal(flag.stdout, HELP);
+  } finally {
+    isolated.cleanup();
+  }
+});
+
+test("--version matches the version command", async () => {
+  const isolated = isolatedCliEnv();
+  try {
+    const command = await runCli(["version"], { env: isolated.env });
+    const flag = await runCli(["--version"], { env: isolated.env });
+    assert.equal(command.code, 0, command.stderr);
+    assert.equal(flag.code, 0, flag.stderr);
+    assert.equal(flag.stdout, command.stdout);
   } finally {
     isolated.cleanup();
   }
@@ -64,11 +87,11 @@ test("tools and cloud discovery keep named product order, tiering, and caps", as
     const allToolCount = toolsAll.stdout.split("\n").filter((line) => /^\s{2}[a-z]/.test(line)).length;
     const cloudCount = cloud.stdout.split("\n").filter((line) => /^\s{2}[a-z]/.test(line)).length;
     assert.equal(defaultToolCount, 15);
-    assert.ok(defaultToolCount <= 15, "ADR 0024 default tools cap");
+    assert.ok(defaultToolCount <= 15, "default tools cap");
     assert.equal(allToolCount, 15);
-    assert.ok(allToolCount <= 15, "ADR 0024 all-tools cap");
+    assert.ok(allToolCount <= 15, "all-tools cap");
     assert.equal(cloudCount, 14);
-    assert.ok(cloudCount <= 15, "ADR 0024 cloud cap");
+    assert.ok(cloudCount <= 15, "cloud cap");
     assert.doesNotMatch(tools.stdout, /shrink-hook|practices|check/);
     assert.doesNotMatch(tools.stdout, /caveman help tools --all/);
     assert.doesNotMatch(toolsAll.stdout, /shrink-hook|practices|check/);
@@ -96,8 +119,8 @@ test("help learn explains summary, detail, and agent implementation paths", asyn
   try {
     const out = await runCli(["help", "learn"], { env: isolated.env });
     assert.equal(out.code, 0, out.stderr);
-    assert.match(out.stdout, /default\s+interactive setup score \+ grouped top moves/);
-    assert.match(out.stdout, /--plain\s+compact text; no animation or keyboard menu/);
+    assert.match(out.stdout, /default\s+interactive Setup Score \+ top findings/);
+    assert.match(out.stdout, /--plain\s+short text; no animation or keyboard menu/);
     assert.match(out.stdout, /--all\s+every finding/);
     assert.match(out.stdout, /implement\s+open Claude Code or Codex/);
   } finally {
@@ -152,6 +175,10 @@ test("namespaced telemetry emits resolved command and subcommand", async () => {
   try {
     const out = await runCli(["sdk", "snippet"], { env: isolated.env, prefix: "tools" });
     assert.equal(out.code, 0, out.stderr);
+    // The POST comes from a detached child after the CLI exits.
+    for (let waited = 0; posts.length < 1 && waited < 5000; waited += 50) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     assert.equal(posts.length, 1);
     assert.equal(posts[0][0].command, "sdk");
     assert.equal(posts[0][0].subcommand, "snippet");

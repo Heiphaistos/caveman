@@ -1,7 +1,8 @@
 {
   "name": "@caveman/provider-catalog",
   "version": "1.0.0",
-  "license": "MIT",
+  "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "build": "go test ../platform/catalog -run TestCurrentCatalogRowsAreFreshAndStructurallyValid -count=1",

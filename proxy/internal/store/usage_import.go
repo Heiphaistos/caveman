@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -29,11 +30,9 @@ type ImportSummary struct {
 
 func (s *Store) ImportCodex(root, sinceExpr string) (ImportSummary, error) {
 	if root == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return ImportSummary{}, err
+		if root = codexRoot(); root == "" {
+			return ImportSummary{}, errors.New("codex home not found")
 		}
-		root = filepath.Join(home, ".codex")
 	}
 	since := parseSince(sinceExpr)
 	paths, err := codexPaths(root)
@@ -64,11 +63,9 @@ func (s *Store) ImportCodex(root, sinceExpr string) (ImportSummary, error) {
 
 func (s *Store) ImportClaude(root, sinceExpr string) (ImportSummary, error) {
 	if root == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return ImportSummary{}, err
+		if root = claudeRoot(); root == "" {
+			return ImportSummary{}, errors.New("claude config dir not found")
 		}
-		root = filepath.Join(home, ".claude")
 	}
 	since := parseSince(sinceExpr)
 	paths, err := claudePaths(root)
@@ -472,6 +469,8 @@ func quotaEventsFromAny(provider, sourceKind, basis, observedAt string, v any) [
 	return out
 }
 
+var sinceClock = time.Now
+
 func parseSince(expr string) time.Time {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
@@ -480,7 +479,7 @@ func parseSince(expr string) time.Time {
 	if strings.HasSuffix(expr, "d") {
 		n, _ := strconv.Atoi(strings.TrimSuffix(expr, "d"))
 		if n > 0 {
-			return time.Now().UTC().Add(-time.Duration(n) * 24 * time.Hour)
+			return sinceClock().UTC().Add(-time.Duration(n) * 24 * time.Hour)
 		}
 	}
 	for _, layout := range []string{time.RFC3339, "2006-01-02"} {

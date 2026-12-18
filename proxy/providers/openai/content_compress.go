@@ -51,7 +51,7 @@ func ExtractCompressible(body []byte, meta providers.RequestMetadata) ([][]byte,
 	}
 	candidates := make([]spliceCandidate, 0, len(zones))
 	for _, zone := range zones {
-		if zone.live {
+		if zone.live && newCompressionEligible(zone.original) {
 			candidates = append(candidates, zone.spliceCandidate)
 		}
 	}
@@ -82,6 +82,8 @@ func ExtractCompressible(body []byte, meta providers.RequestMetadata) ([][]byte,
 // stays byte-stable for the whole conversation. Assistant/system/developer blocks
 // are never collected: the proxy never compresses them, so a substitution could
 // never exist for them.
+// Small tool JSON remains replayable when TOON is disabled, but is not Live:
+// changing the flag must suppress new compression without withdrawing old bytes.
 //
 // Exported for the same reason ExtractCompressible is: Azure OpenAI and
 // OpenAI-compatible adapters reuse the identical wire grammar.
@@ -100,7 +102,7 @@ func ExtractStabilizable(body []byte, meta providers.RequestMetadata) ([]provide
 		candidates[i] = zone.spliceCandidate
 		blocks[i] = providers.RewritableBlock{
 			Content: append([]byte(nil), zone.original...),
-			Live:    zone.live,
+			Live:    zone.live && newCompressionEligible(zone.original),
 			Kind:    zone.kind,
 		}
 	}
@@ -125,6 +127,11 @@ func ExtractStabilizable(body []byte, meta providers.RequestMetadata) ([]provide
 // (per-message parse problems are skipped, not failed), which is what makes the
 // skip safe.
 func rewritableZones(body []byte, meta providers.RequestMetadata, liveOnly bool) ([]zoneCandidate, bool) {
+	// Counting must measure the caller's exact prompt. Neither live compression
+	// nor reuse of a previously compressed prefix may alter an accounting call.
+	if isInputTokenCountEndpoint(meta.Endpoint) {
+		return nil, false
+	}
 	root, ok := rootObjectSpan(body)
 	if !ok {
 		return nil, false
@@ -196,6 +203,7 @@ func responsesZones(body []byte, root jsonSpan, liveOnly bool) ([]zoneCandidate,
 	}
 	latestUser, latestTool := -1, -1
 	recovered := make(map[string]bool)
+	isToolOutput := make([]bool, len(items))
 	for i, item := range items {
 		if item.start >= item.end || body[item.start] != '{' {
 			continue
@@ -203,9 +211,10 @@ func responsesZones(body []byte, root jsonSpan, liveOnly bool) ([]zoneCandidate,
 		typ, _ := objectStringField(body, item, "type")
 		role, _ := objectStringField(body, item, "role")
 		switch {
-		case typ == "function_call_output":
+		case typ == "function_call_output" || typ == "custom_tool_call_output":
 			latestTool = i
-		case typ == "function_call":
+			isToolOutput[i] = true
+		case typ == "function_call" || typ == "custom_tool_call":
 			name, _ := objectStringField(body, item, "name")
 			if providers.IsRecoveryToolName(name) {
 				if id, ok := objectStringField(body, item, "call_id"); ok && id != "" {
@@ -216,9 +225,18 @@ func responsesZones(body []byte, root jsonSpan, liveOnly bool) ([]zoneCandidate,
 			latestUser = i
 		}
 	}
+	// Mark the entire contiguous parallel tool-output burst ending at latestTool
+	// as live, not just the single last item. Parallel tool calls arrive in one
+	// batch after the model's function_call/custom_tool_call items; marking only
+	// latestTool left every earlier sibling in the same brand-new turn uncompressed
+	// and permanently stamped RawDecisionHandle on the next turn.
+	liveTool := make(map[int]bool)
+	for i := latestTool; i >= 0 && isToolOutput[i]; i-- {
+		liveTool[i] = true
+	}
 	var out []zoneCandidate
 	for i, item := range items {
-		live := i == latestTool || i == latestUser
+		live := liveTool[i] || i == latestUser
 		if liveOnly && !live {
 			continue
 		}
@@ -229,17 +247,26 @@ func responsesZones(body []byte, root jsonSpan, liveOnly bool) ([]zoneCandidate,
 		role, _ := objectStringField(body, item, "role")
 		var candidates []spliceCandidate
 		switch {
-		case typ == "function_call_output":
+		case typ == "function_call_output" || typ == "custom_tool_call_output":
 			// Recovered bytes are never a compression candidate — see
 			// providers.IsRecoveryToolName.
 			if id, ok := objectStringField(body, item, "call_id"); ok && recovered[id] {
 				continue
 			}
 			output, found := findObjectField(body, item, "output")
-			if !found || !isJSONString(body, output) {
+			if !found {
 				continue
 			}
-			collectStringCandidate(body, output, &candidates, true)
+			// Codex 0.149+ sends custom_tool_call_output.output as an ARRAY of
+			// {"type":"input_text","text":...} parts (the shell result split into a
+			// header part and the body part), not a string. Treating only the
+			// string form as a candidate left the live zone empty for every
+			// tool turn, so nothing compressed on real Codex traffic.
+			if isJSONString(body, output) {
+				collectStringCandidate(body, output, &candidates, true)
+			} else {
+				candidates = collectResponsesOutputParts(body, output)
+			}
 		case role == "user":
 			candidates = collectResponsesContent(body, item)
 		default:
@@ -247,7 +274,7 @@ func responsesZones(body []byte, root jsonSpan, liveOnly bool) ([]zoneCandidate,
 		}
 		for _, c := range candidates {
 			kind := "history"
-			if typ == "function_call_output" {
+			if typ == "function_call_output" || typ == "custom_tool_call_output" {
 				kind = "tool_result"
 			}
 			out = append(out, zoneCandidate{spliceCandidate: c, live: live, kind: kind})
@@ -329,23 +356,51 @@ func collectResponsesContent(body []byte, item jsonSpan) []spliceCandidate {
 	return candidates
 }
 
-// latestOpenAITargets is the live-zone rule for the chat grammar: the latest tool
-// message and the latest user message. Everything before them is history the
-// provider may already have cached automatically.
+// collectResponsesOutputParts collects the text parts of an array-shaped tool
+// output: [{"type":"input_text","text":...}, ...]. Same part types as a user
+// message's content array; forced TOON is allowed because the bytes are tool
+// output, exactly like the string form.
+func collectResponsesOutputParts(body []byte, output jsonSpan) []spliceCandidate {
+	if output.start >= output.end || body[output.start] != '[' {
+		return nil
+	}
+	parts, ok := arrayElements(body, output)
+	if !ok {
+		return nil
+	}
+	var candidates []spliceCandidate
+	for _, part := range parts {
+		typ, _ := objectStringField(body, part, "type")
+		if typ != "input_text" && typ != "text" && typ != "output_text" {
+			continue
+		}
+		if text, found := findObjectField(body, part, "text"); found && isJSONString(body, text) {
+			collectStringCandidate(body, text, &candidates, true)
+		}
+	}
+	return candidates
+}
+
+// latestOpenAITargets is the live-zone rule for the chat grammar: the latest
+// contiguous burst of parallel tool messages plus the latest user message.
+// Everything before them is history the provider may already have cached
+// automatically.
 func latestOpenAITargets(body []byte, messages []jsonSpan) map[int]bool {
 	latestUser := -1
 	latestTool := -1
+	isTool := make([]bool, len(messages))
 	for i, msg := range messages {
 		switch messageRole(body, msg) {
 		case "user":
 			latestUser = i
 		case "tool":
 			latestTool = i
+			isTool[i] = true
 		}
 	}
 	targets := map[int]bool{}
-	if latestTool >= 0 {
-		targets[latestTool] = true
+	for i := latestTool; i >= 0 && isTool[i]; i-- {
+		targets[i] = true
 	}
 	if latestUser >= 0 {
 		targets[latestUser] = true
@@ -398,12 +453,15 @@ func collectStringCandidate(body []byte, span jsonSpan, out *[]spliceCandidate, 
 	*out = append(*out, spliceCandidate{jsonSpan: span, original: original})
 }
 
+// Discovery must survive configuration changes: a small tool JSON block may
+// already have a durable replacement that the provider cached on an earlier run.
 func forcedTOONCandidate(original []byte) bool {
-	if !strings.EqualFold(os.Getenv("CAVE_ENGINE_TOON"), "best-of") {
-		return false
-	}
 	trimmed := bytes.TrimSpace(original)
 	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+}
+
+func newCompressionEligible(original []byte) bool {
+	return len(original) >= minCompressBlockBytes || strings.EqualFold(os.Getenv("CAVE_ENGINE_TOON"), "best-of")
 }
 
 func messageRole(body []byte, msg jsonSpan) string {

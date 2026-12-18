@@ -1,4 +1,4 @@
-// Unit tests for bin/lib/settings.js — the JSONC-tolerant settings helper.
+// Unit tests for installer/lib/settings.js — the JSONC-tolerant settings helper.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const SETTINGS = require('../../bin/lib/settings.js');
+const SETTINGS = require('../../installer/lib/settings.js');
 
 function tmpFile(name, contents) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-settings-'));
@@ -65,6 +65,18 @@ test('readSettings handles plain JSON', () => {
   assert.deepEqual(SETTINGS.readSettings(p), { theme: 'dark' });
 });
 
+test('readSettings refuses non-object roots without changing the file', () => {
+  for (const raw of ['[]', '42', 'true', '"settings"', '[ /* comment */ ]']) {
+    const p = tmpFile('s.json', raw);
+    try {
+      assert.equal(SETTINGS.readSettings(p), null, raw);
+      assert.equal(fs.readFileSync(p, 'utf8'), raw);
+    } finally {
+      fs.rmSync(path.dirname(p), { recursive: true, force: true });
+    }
+  }
+});
+
 test('readSettings handles JSONC (comments + trailing commas)', () => {
   const p = tmpFile('s.json', `// my settings
 {
@@ -72,6 +84,17 @@ test('readSettings handles JSONC (comments + trailing commas)', () => {
   "hooks": {},
 }`);
   assert.deepEqual(SETTINGS.readSettings(p), { theme: 'dark', hooks: {} });
+});
+
+// Windows PowerShell 5.1 `Set-Content -Encoding UTF8` starts the file with a
+// UTF-8 BOM. JSON.parse rejects it, so the installer refused to merge.
+test('readSettings accepts a UTF-8 BOM and writeSettings keeps it', () => {
+  const p = tmpFile('s.json', '﻿{"theme":"dark"}\r\n');
+  assert.deepEqual(SETTINGS.readSettings(p), { theme: 'dark' });
+  SETTINGS.writeSettings(p, { theme: 'light' });
+  const bytes = fs.readFileSync(p);
+  assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'BOM dropped on write');
+  assert.deepEqual(SETTINGS.readSettings(p), { theme: 'light' });
 });
 
 test('readSettings returns {} for missing file', () => {
@@ -100,6 +123,18 @@ test('writeSettings removes its temporary file when rename fails', () => {
     fs.readdirSync(dir).filter((name) => name.startsWith('.settings.json.') && name.endsWith('.tmp')),
     [],
   );
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('writeSettings writes a linked settings file at its target and keeps the link', { skip: process.platform === 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-settings-link-'));
+  const target = path.join(dir, 'dotfiles-settings.json');
+  fs.writeFileSync(target, '{}\n');
+  const link = path.join(dir, 'settings.json');
+  fs.symlinkSync(target, link);
+  SETTINGS.writeSettings(link, { a: 1 });
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { a: 1 });
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -134,6 +169,37 @@ test('addCommandHook is idempotent on substring marker', () => {
   assert.equal(a, true);
   assert.equal(b, false);
   assert.equal(s.hooks.SessionStart.length, 1);
+});
+
+// Re-running the installer is the obvious repair for a hook whose baked node
+// path died (brew upgrade, removed nvm version) or that still has the pre-#835
+// PowerShell form. addCommandHook used to stop at the marker and keep both.
+test('addCommandHook rewrites our stale hook command in place', () => {
+  const opts = (command) => ({ command, marker: 'caveman-activate' });
+  const fresh = '"/opt/homebrew/bin/node" "/h/hooks/caveman-activate.js"';
+  for (const [stale, now] of [
+    ['"/opt/homebrew/Cellar/node/26.5.0/bin/node" "/h/hooks/caveman-activate.js"', fresh],
+    ["& 'C:\\Program Files\\nodejs\\node.exe' 'C:\\Users\\me\\.claude\\hooks\\caveman-activate.js'",
+      '"C:/Program Files/nodejs/node.exe" "C:/Users/me/.claude/hooks/caveman-activate.js"'],
+  ]) {
+    const s = { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: stale, timeout: 30 }] }] } };
+    assert.ok(SETTINGS.addCommandHook(s, 'SessionStart', opts(now)), `not repaired: ${stale}`);
+    assert.deepEqual(s.hooks.SessionStart, [{ hooks: [{ type: 'command', command: now, timeout: 30 }] }]);
+    assert.equal(SETTINGS.addCommandHook(s, 'SessionStart', opts(now)), false);
+  }
+  // A hook pointed at another copy of the script (a dev clone) stays put.
+  const clone = '"/usr/bin/node" "/src/caveman/src/hooks/caveman-activate.js"';
+  const elsewhere = { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: clone }] }] } };
+  assert.equal(SETTINGS.addCommandHook(elsewhere, 'SessionStart', opts(fresh)), false);
+  assert.equal(elsewhere.hooks.SessionStart[0].hooks[0].command, clone);
+  const record = { hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: '"/gone/node" "/h/caveman-stats.js" --record' }] }] } };
+  SETTINGS.addCommandHook(record, 'SessionEnd', { command: '"/new/node" "/h/caveman-stats.js" --record', marker: 'caveman-stats' });
+  assert.equal(record.hooks.SessionEnd[0].hooks[0].command, '"/new/node" "/h/caveman-stats.js" --record');
+  // A hand-edited command (env prefix, wrapper) stays the user's.
+  const custom = 'CAVEMAN_DEFAULT_MODE=ultracave node /h/hooks/caveman-activate.js';
+  const s = { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: custom }] }] } };
+  assert.equal(SETTINGS.addCommandHook(s, 'SessionStart', opts(fresh)), false);
+  assert.equal(s.hooks.SessionStart[0].hooks[0].command, custom);
 });
 
 test('hasCavemanHook detects via substring', () => {
@@ -225,10 +291,58 @@ test('rewriteLegacyManagedHookCommands rewrites bare-node managed scripts', () =
       ] }],
     },
   };
-  const n = SETTINGS.rewriteLegacyManagedHookCommands(s, '/usr/local/bin/node');
+  // Pin the platform: this asserts the POSIX quoting shape, which the host
+  // default would silently swap for PowerShell on a Windows CI box (the
+  // Windows shape has its own test below).
+  const n = SETTINGS.rewriteLegacyManagedHookCommands(s, '/usr/local/bin/node', 'linux');
   assert.equal(n, 1);
   assert.match(s.hooks.SessionStart[0].hooks[0].command, /"\/usr\/local\/bin\/node" "\/abs\/hooks\/caveman-activate\.js"/);
   assert.equal(s.hooks.SessionStart[0].hooks[1].command, 'node /abs/hooks/some-user-hook.js');
+});
+
+// #835: Git Bash is Claude Code's default hook shell on Windows, so the
+// rewrite must emit a bash-parseable command. The old PowerShell
+// call-operator shape (`& 'x' 'y'`) was a bash syntax error, meaning the
+// "migration" rewrote a working bare-node hook into a broken one.
+test('rewriteLegacyManagedHookCommands emits a bash-safe command on Windows', () => {
+  const s = {
+    hooks: {
+      SessionStart: [{ hooks: [{ type: 'command', command: "node \"C:/Users/O'Brien/.claude/hooks/caveman-activate.js\"" }] }],
+    },
+  };
+  const n = SETTINGS.rewriteLegacyManagedHookCommands(s, "C:/Program Files/nodejs/node.exe", 'win32');
+  assert.equal(n, 1);
+  assert.equal(
+    s.hooks.SessionStart[0].hooks[0].command,
+    '"C:/Program Files/nodejs/node.exe" "C:/Users/O\'Brien/.claude/hooks/caveman-activate.js"',
+  );
+});
+
+// src/hooks/install.{sh,ps1} write the SessionEnd recorder as
+// `node "<dir>/caveman-stats.js" --record`. The trailing flag must not stop the
+// migration, or addCommandHook sees the marker and leaves it on bare `node`.
+test('rewriteLegacyManagedHookCommands keeps trailing flags on bare-node scripts', () => {
+  const s = {
+    hooks: {
+      SessionEnd: [{ hooks: [{ type: 'command', command: 'node "/h/caveman-stats.js" --record' }] }],
+    },
+  };
+  const n = SETTINGS.rewriteLegacyManagedHookCommands(s, '/usr/local/bin/node', 'linux');
+  assert.equal(n, 1);
+  assert.equal(s.hooks.SessionEnd[0].hooks[0].command, '"/usr/local/bin/node" "/h/caveman-stats.js" --record');
+});
+
+// src/hooks/install.sh wires SubagentStart as a bare `node <activate> --subagent`.
+test('rewriteLegacyManagedHookCommands keeps the --subagent flag', () => {
+  const s = {
+    hooks: {
+      SubagentStart: [{ hooks: [{ type: 'command', command: 'node "/abs/hooks/caveman-activate.js" --subagent' }] }],
+    },
+  };
+  const n = SETTINGS.rewriteLegacyManagedHookCommands(s, '/usr/local/bin/node', 'linux');
+  assert.equal(n, 1);
+  assert.equal(s.hooks.SubagentStart[0].hooks[0].command,
+    '"/usr/local/bin/node" "/abs/hooks/caveman-activate.js" --subagent');
 });
 
 test('rewriteLegacyManagedHookCommands ignores already-absolute node commands', () => {
@@ -264,6 +378,45 @@ test('pruneOrphanedManagedHooks removes managed hook whose target is missing (ab
     },
   };
   const removed = SETTINGS.pruneOrphanedManagedHooks(s, '/tmp/__cm_cfg_missing');
+  assert.equal(removed, 1);
+  assert.equal(s.hooks, undefined);
+});
+
+test('pruneOrphanedManagedHooks keeps a foreign-platform absolute path it cannot judge', {
+  // The fixture is a Windows path. On win32 that path is native, so a missing
+  // file is a real orphan. The case under test is POSIX reading that path.
+  skip: process.platform === 'win32' ? 'Windows path is native on win32' : false,
+}, () => {
+  // A roaming settings.json written on Windows, processed on POSIX: path
+  // .isAbsolute() says false for `C:\...`, so the old code joined it under
+  // baseDir, found nothing, and pruned a hook that is live on the machine that
+  // wrote it. Existence is only knowable for paths of our own platform.
+  // Platform is passed explicitly because a Windows runner resolves `C:\...`
+  // natively and would prune it — the scenario only exists POSIX-side.
+  const s = {
+    hooks: {
+      SessionStart: [{ hooks: [
+        { type: 'command', command: '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\me\\.claude\\hooks\\caveman-activate.js"' },
+      ] }],
+    },
+  };
+  const removed = SETTINGS.pruneOrphanedManagedHooks(s, '/tmp/__cm_cfg_missing', 'linux');
+  assert.equal(removed, 0, 'must not prune a hook whose path belongs to another platform');
+  assert.equal(s.hooks.SessionStart[0].hooks.length, 1);
+});
+
+test('pruneOrphanedManagedHooks judges a Windows path natively when platform is win32', () => {
+  // Same settings as above, own-platform side: `C:\...` is absolute for a
+  // Windows host, so the foreign-path guard must not fire and the missing
+  // target is a real orphan.
+  const s = {
+    hooks: {
+      SessionStart: [{ hooks: [
+        { type: 'command', command: '"C:\\Program Files\\nodejs\\node.exe" "C:\\no\\such\\dir\\caveman-activate.js"' },
+      ] }],
+    },
+  };
+  const removed = SETTINGS.pruneOrphanedManagedHooks(s, '/tmp/__cm_cfg_missing', 'win32');
   assert.equal(removed, 1);
   assert.equal(s.hooks, undefined);
 });

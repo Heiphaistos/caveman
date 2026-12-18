@@ -40,6 +40,8 @@ const keyNames = [
 process.stdout.write(JSON.stringify({
   argv: process.argv.slice(2),
   customBaseUrl: process.env.CUSTOM_BASE_URL || "",
+  openaiBaseUrl: process.env.OPENAI_BASE_URL || "",
+  openaiApiBase: process.env.OPENAI_API_BASE || "",
   hasCustomApiKey: Object.prototype.hasOwnProperty.call(process.env, "CUSTOM_API_KEY"),
   customApiKey: process.env.CUSTOM_API_KEY || "",
   apiKeyVars: Object.fromEntries(keyNames.filter((key) => Object.prototype.hasOwnProperty.call(process.env, key)).map((key) => [key, process.env[key]]))
@@ -81,7 +83,7 @@ test("wrap hermes local injects CUSTOM_BASE_URL, never appends --api-key, and wa
   const out = await runCli(["wrap", "hermes", "-z", "hi", "-m", "gpt-5.6"], env);
   assert.equal(out.code, 0, out.stderr);
   const seen = JSON.parse(out.stdout);
-  assert.equal(seen.customBaseUrl, "http://127.0.0.1:18801/w/hermes");
+  assert.equal(seen.customBaseUrl, "http://127.0.0.1:18801/w/hermes/v1");
   assert.equal(seen.hasCustomApiKey, false, "empty cave_api_key render must omit CUSTOM_API_KEY");
   assert.deepEqual(seen.argv.slice(0, 2), ["--provider", "custom"], "profile provider args must precede user args");
   assert.deepEqual(seen.argv.slice(2), ["-z", "hi", "-m", "gpt-5.6"], "user args must remain after profile args");
@@ -110,7 +112,7 @@ test("wrap hermes managed injects host-derived API key env and never appends --a
   const out = await runCli(["wrap", "hermes"], env);
   assert.equal(out.code, 0, out.stderr);
   const seen = JSON.parse(out.stdout);
-  assert.equal(seen.customBaseUrl, "https://gateway.example-cave.com/w/hermes");
+  assert.equal(seen.customBaseUrl, "https://gateway.example-cave.com/w/hermes/v1");
   assert.equal(seen.hasCustomApiKey, false, "Hermes request auth must use host-derived env, not CUSTOM_API_KEY");
   assert.equal(seen.apiKeyVars.EXAMPLE_CAVE_API_KEY, "cave_test_key");
   assert.deepEqual(seen.argv, ["--provider", "custom"]);
@@ -130,7 +132,7 @@ test("wrap hermes loopback gateway does not derive an API key env and does not c
   const out = await runCli(["wrap", "hermes"], env);
   assert.equal(out.code, 0, out.stderr);
   const seen = JSON.parse(out.stdout);
-  assert.equal(seen.customBaseUrl, "http://127.0.0.1:18804/w/hermes");
+  assert.equal(seen.customBaseUrl, "http://127.0.0.1:18804/w/hermes/v1");
   assert.equal(seen.hasCustomApiKey, false, "loopback Hermes auth stays on the local proxy side");
   assert.equal(seen.apiKeyVars.EXAMPLE_CAVE_API_KEY, undefined);
   assert.equal(seen.apiKeyVars.LOCALHOST_API_KEY, undefined);
@@ -208,4 +210,24 @@ writeFileSync(${JSON.stringify(modeFile)}, JSON.stringify({ mode: process.env.CA
   assert.equal(out.code, 0, out.stderr);
   assert.ok(existsSync(modeFile), "pixel shortcut must invoke proxy startup");
   assert.equal(JSON.parse(readFileSync(modeFile, "utf8")).mode, "pixel");
+});
+
+test("wrap hermes gives OPENAI_BASE_URL /v1 suffix and omits --provider custom on subcommands/--help", async () => {
+  const binDir = hermesStubDir();
+  const home = mkdtempSync(join(tmpdir(), "cave-hermes-subcmd-"));
+  const env = hermesEnv(binDir, home, "http://127.0.0.1:18805", { OPENAI_API_KEY: "sk-local" });
+
+  const chat = await runCli(["wrap", "hermes", "-z", "hi"], env);
+  assert.equal(chat.code, 0, chat.stderr);
+  const seenChat = JSON.parse(chat.stdout);
+  assert.equal(seenChat.openaiBaseUrl, "http://127.0.0.1:18805/w/hermes/v1");
+  assert.equal(seenChat.openaiApiBase, "http://127.0.0.1:18805/w/hermes/v1");
+
+  const status = await runCli(["wrap", "hermes", "status"], env);
+  assert.equal(status.code, 0, status.stderr);
+  assert.deepEqual(JSON.parse(status.stdout).argv, ["status"]);
+
+  const help = await runCli(["hermes", "--help"], env);
+  assert.equal(help.code, 0, help.stderr);
+  assert.deepEqual(JSON.parse(help.stdout).argv, ["--help"]);
 });

@@ -109,8 +109,8 @@ var defaultMantleRegions = []string{
 }
 
 // defaultModelPrefixes is the built-in model-id allowlist, matched as prefixes
-// so versioned model ids (e.g. anthropic.claude-3-5-sonnet-20241022-v2:0) and
-// cross-region inference profiles (e.g. us.anthropic.claude-3-5-sonnet…) are
+// so versioned model ids (e.g. anthropic.claude-haiku-4-5-20251001-v1:0) and
+// cross-region inference profiles (e.g. us.anthropic.claude-sonnet-4-6) are
 // covered. Operators override it with CAVE_BEDROCK_MODEL_ALLOWLIST.
 var defaultModelPrefixes = []string{
 	"anthropic.claude-",
@@ -177,6 +177,9 @@ func (a Adapter) ResolveUpstreamURL(ctx context.Context, req *http.Request, rout
 		if !modelAllowed(modelID) {
 			return nil, fmt.Errorf("bedrock model %q is not on the allowlist", modelID)
 		}
+		// Join the escaped form too: Path alone is decoded, so an ARN's %2F
+		// would go upstream as a path separator.
+		base.RawPath = strings.TrimRight(base.EscapedPath(), "/") + strings.TrimPrefix(req.URL.EscapedPath(), "/bedrock")
 		base.Path = strings.TrimRight(base.Path, "/") + strings.TrimPrefix(req.URL.Path, "/bedrock")
 	case endpointMantle:
 		if !env.Bool("CAVE_BEDROCK_MANTLE_ENABLED", false) {
@@ -188,7 +191,7 @@ func (a Adapter) ResolveUpstreamURL(ctx context.Context, req *http.Request, rout
 		if !mantleActionAllowed(req.URL.Path) {
 			return nil, fmt.Errorf("bedrock Mantle path %q is not allowed", req.URL.Path)
 		}
-		base, err = resolveMantleBase(base, region)
+		base, err = resolveMantleBase(base)
 		if err != nil {
 			return nil, err
 		}
@@ -199,7 +202,7 @@ func (a Adapter) ResolveUpstreamURL(ctx context.Context, req *http.Request, rout
 	base.RawQuery = req.URL.RawQuery
 
 	if env.IsProduction() {
-		if err := ssrf.ValidateURL(ctx, base.String(), ssrf.ManagedConfig()); err != nil {
+		if err := providers.ValidateUpstreamEndpoint(ctx, base, ssrf.ManagedConfig()); err != nil {
 			return nil, err
 		}
 		hostKind, _, ok := bedrockHostKind(base.Hostname())
@@ -230,13 +233,16 @@ func mantleActionAllowed(path string) bool {
 	}
 }
 
-func resolveMantleBase(base *url.URL, region string) (*url.URL, error) {
-	if kind, _, ok := bedrockHostKind(base.Hostname()); ok {
+// resolveMantleBase derives the Mantle host only from the configured base host.
+// resolveRegion already forces any x-cave-aws-region header to equal that host's
+// region, so taking the region from the host keeps caller input out of the URL.
+func resolveMantleBase(base *url.URL) (*url.URL, error) {
+	if kind, hostRegion, ok := bedrockHostKind(base.Hostname()); ok {
 		if kind == endpointMantle {
 			clone := *base
 			return &clone, nil
 		}
-		return url.Parse(MantleBaseURL(region))
+		return url.Parse(MantleBaseURL(hostRegion))
 	}
 	// Local/self-hosted test endpoints use the configured base and only swap the
 	// path. Production rejects non-Bedrock hosts below.
@@ -256,7 +262,7 @@ func MantleBaseURL(region string) string {
 
 func actionAllowed(action string) bool {
 	switch action {
-	case "invoke", "invoke-with-response-stream", "converse", "converse-stream":
+	case "invoke", "invoke-with-response-stream", "converse", "converse-stream", "count-tokens":
 		return true
 	default:
 		return false
@@ -301,7 +307,7 @@ func (a Adapter) InspectRequest(ctx context.Context, body providers.BodyReader, 
 	} else if region := regionFromHost(headers.Get("x-cave-bedrock-host")); region != "" {
 		meta.Region = region
 	} else {
-		meta.Region = env.String("CAVE_BEDROCK_REGION", "us-east-1")
+		meta.Region = environmentRegion()
 	}
 	if headers.Get("x-amzn-bedrock-guardrail-identifier") != "" || headers.Get("x-amzn-bedrock-guardrail-version") != "" {
 		// Guardrails are billed in text/image units outside model token rates.
@@ -356,7 +362,21 @@ func resolveRegion(req *http.Request, base *url.URL) (string, error) {
 	if r := regionFromHost(req.Header.Get("x-cave-bedrock-host")); r != "" {
 		return r, nil
 	}
-	return env.String("CAVE_BEDROCK_REGION", "us-east-1"), nil
+	return environmentRegion(), nil
+}
+
+// environmentRegion mirrors the precedence the proxy's own config uses
+// (CAVE_BEDROCK_REGION, then the standard AWS variables) so a request whose
+// upstream host does not name a region — a VPC endpoint, a PrivateLink host —
+// is signed for the region the operator actually configured instead of
+// silently falling back to us-east-1 and failing the signature.
+func environmentRegion() string {
+	for _, key := range []string{"CAVE_BEDROCK_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"} {
+		if region := strings.TrimSpace(env.String(key, "")); region != "" {
+			return region
+		}
+	}
+	return "us-east-1"
 }
 
 // signingRegion picks the AWS region the SigV4 scope is built for. The resolved
@@ -371,7 +391,7 @@ func signingRegion(req *http.Request, upstream *url.URL) string {
 	if r := strings.TrimSpace(req.Header.Get("x-cave-aws-region")); r != "" {
 		return r
 	}
-	return env.String("CAVE_BEDROCK_REGION", "us-east-1")
+	return environmentRegion()
 }
 
 func regionFromHost(host string) string {
