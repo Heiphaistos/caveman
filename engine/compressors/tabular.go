@@ -5,7 +5,6 @@ import (
 	"encoding/csv"
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -96,8 +95,24 @@ func (c *tabularCompressor) compress(input []byte, query string) ([]byte, bool) 
 	if table.kind == tableMarkdown {
 		headerRows = 2
 	}
-	if len(table.rows) < c.minRows || len(table.rows) <= headerRows+c.keepFirst+c.keepLast+1 {
+	shaped, elidedBytes, ok := c.shapeRows(table, headerRows, query)
+	if !ok {
 		return nil, false
+	}
+	return encodeTable(table, shaped, elidedBytes, input)
+}
+
+// shapeRows picks the rows of a parsed table to keep and replaces each run of
+// dropped rows with a one-cell marker row. The first headerRows rows are the
+// header and are always kept; table.rows[0] names the columns for the
+// invariants. It returns the shaped rows and the bytes the markers replaced,
+// with ok=false when the table is too small to shape or nothing was dropped.
+// The HTML compressor shapes the tables it lifts out of a page through this
+// same path, so a table reads the same to the agent whether it arrived as CSV or
+// as markup.
+func (c *tabularCompressor) shapeRows(table parsedTable, headerRows int, query string) ([][]string, int, bool) {
+	if len(table.rows) < c.minRows || len(table.rows) <= headerRows+c.keepFirst+c.keepLast+1 {
+		return nil, 0, false
 	}
 
 	keep := make([]bool, len(table.rows))
@@ -160,8 +175,14 @@ func (c *tabularCompressor) compress(input []byte, query string) ([]byte, bool) 
 	}
 	flush()
 	if len(shaped) >= len(table.rows) {
-		return nil, false
+		return nil, 0, false
 	}
+	return shaped, elidedBytes, true
+}
+
+// encodeTable writes shaped rows back in the table's own format, with the
+// elision contract line when enough was dropped.
+func encodeTable(table parsedTable, shaped [][]string, elidedBytes int, input []byte) ([]byte, bool) {
 	// The contract line rides as a final row so the table stays a table. Re-entry
 	// is short-circuited by tabularMarkerRe above, so it can never be appended
 	// twice.
@@ -247,11 +268,15 @@ func parseTable(input []byte) (parsedTable, bool) {
 			return parsedTable{}, false
 		}
 	}
-	return parsedTable{kind: kind, rows: rows, delimiter: delimiter, crlf: bytes.Contains(input, []byte("\r\n"))}, true
+	return parsedTable{kind: kind, rows: rows, delimiter: delimiter, crlf: majorityCRLF(input)}, true
 }
 
 func parseMarkdownTable(input []byte) (parsedTable, bool) {
-	crlf := bytes.Contains(input, []byte("\r\n"))
+	// ponytail: majority, not "contains any" — one stray CRLF must not re-terminate
+	// the file. This compressor re-encodes the table from parsed rows, so unlike the
+	// line-oriented compressors it cannot preserve each line's own ending; a truly
+	// mixed table still comes out uniform. Track per-row endings if that ever matters.
+	crlf := majorityCRLF(input)
 	normalized := bytes.ReplaceAll(input, []byte("\r\n"), []byte("\n"))
 	raw := bytes.Split(bytes.TrimSuffix(normalized, []byte("\n")), []byte("\n"))
 	if len(raw) < 3 {
@@ -263,10 +288,9 @@ func parseMarkdownTable(input []byte) (parsedTable, bool) {
 		if !strings.HasPrefix(text, "|") || !strings.HasSuffix(text, "|") {
 			return parsedTable{}, false
 		}
-		parts := strings.Split(strings.Trim(text, "|"), "|")
-		row := make([]string, len(parts))
-		for i, part := range parts {
-			row[i] = strings.TrimSpace(part)
+		row, ok := splitMarkdownRow(text)
+		if !ok {
+			return parsedTable{}, false
 		}
 		rows = append(rows, row)
 	}
@@ -286,6 +310,34 @@ func parseMarkdownTable(input []byte) (parsedTable, bool) {
 	return parsedTable{kind: tableMarkdown, rows: rows, delimiter: '|', crlf: crlf}, true
 }
 
+// splitMarkdownRow splits a "| a | b |" line into its trimmed cells. A
+// backslash escapes the next character, so an escaped pipe ("a \| b", the
+// only way GFM allows a literal pipe in a cell, code spans included) stays
+// inside its cell instead of starting a new one. The cells keep their escapes,
+// so a kept row is written back with the same pipes it was read with.
+func splitMarkdownRow(text string) ([]string, bool) {
+	inner := strings.TrimPrefix(text, "|")
+	var cells []string
+	start := 0
+	closed := false
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			i++
+		case '|':
+			cells = append(cells, strings.TrimSpace(inner[start:i]))
+			start = i + 1
+			closed = start == len(inner)
+		}
+	}
+	if !closed {
+		// The line ends in an escaped pipe (or a lone backslash), not in the
+		// closing delimiter.
+		return nil, false
+	}
+	return cells, true
+}
+
 func keepNumericExtrema(rows [][]string, start int, keep []bool) {
 	if len(rows) == 0 || start >= len(rows) {
 		return
@@ -295,8 +347,15 @@ func keepNumericExtrema(rows [][]string, start int, keep []bool) {
 		minIndex, maxIndex := -1, -1
 		minValue, maxValue := 0.0, 0.0
 		for row := start; row < len(rows); row++ {
-			value, err := strconv.ParseFloat(strings.TrimSpace(rows[row][column]), 64)
-			if err != nil {
+			// invariantNumber, not ParseFloat: a NaN parses cleanly and then
+			// compares false against everything, so the first one seen would
+			// latch both minIndex and maxIndex and no later row could ever
+			// displace it — the column's real extrema would stop being kept,
+			// which is this function's whole job. A percentage is read as its
+			// number: a coverage or error-rate column is as numeric as any other,
+			// and its one outlier is the row the agent is looking for.
+			value, isNumber := invariantNumber(strings.TrimSuffix(strings.TrimSpace(rows[row][column]), "%"))
+			if !isNumber {
 				continue
 			}
 			numeric++

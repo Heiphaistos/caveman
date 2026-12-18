@@ -18,7 +18,7 @@ import (
 // the provider cache prefix. It changes model-visible bytes, so it is default
 // OFF, opt-in per operator, gated on the same local-wrap conditions live-zone
 // compression needs, and every rewritten catalog has its exact original in CCR
-// first (ADR 0024 §2, local wrap: recovery + CCR).
+// first.
 
 // toolCatalog is a Claude-Code-shaped catalog: schema annotations worth removing,
 // an MCP annotations block whose "title" is the tool's display NAME, a property
@@ -53,9 +53,10 @@ func strippedToolCatalog(t *testing.T) string {
 // so a test exercises the tool-schema path alone. It strips through the engine's
 // canonical function — the same one the binary wires.
 type toolSchemaStripCompressor struct {
-	mu     sync.Mutex
-	stored [][]byte
-	strips int
+	mu        sync.Mutex
+	stored    [][]byte
+	strips    int
+	failStore bool
 }
 
 func (c *toolSchemaStripCompressor) CompressSegment(seg []byte) ([]byte, int, int) {
@@ -65,6 +66,9 @@ func (c *toolSchemaStripCompressor) CompressSegment(seg []byte) ([]byte, int, in
 func (c *toolSchemaStripCompressor) StoreOriginal(body []byte) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failStore {
+		return "", errTestPrefixCacheDown
+	}
 	c.stored = append(c.stored, append([]byte(nil), body...))
 	return contentHandle(body), nil
 }
@@ -383,5 +387,96 @@ func TestToolSchemaStripWithoutPrefixCachePassesThrough(t *testing.T) {
 	}
 	if comp.strips != 0 || len(comp.stored) != 0 {
 		t.Fatalf("no prefix cache still stripped: strips=%d stored=%d", comp.strips, len(comp.stored))
+	}
+}
+
+// TestToolSchemaStripSurvivesStoreFailure: the catalog is the head of the
+// provider prefix. A strip that fell back to the original catalog whenever the
+// recovery store failed busted every conversation's whole prefix that turn; one
+// that stripped a catalog it had first sent unstripped busted it the other way.
+// The first decision for a catalog is remembered and re-sent from then on.
+func TestToolSchemaStripSurvivesStoreFailure(t *testing.T) {
+	rt := &captureTransport{responses: []string{subMessageRespBody, subMessageRespBody, subMessageRespBody, subMessageRespBody}}
+	comp := &toolSchemaStripCompressor{}
+	srv, _ := newToolSchemaStripServer(t, comp, rt, Config{RecoveryViaMCP: true, ToolSchemaStrip: toolSchemaStripMode})
+	stripped := strippedToolCatalog(t)
+
+	serveBody(t, srv, "/v1/messages", toolCatalogRequest("first turn"), subscriptionAgentHeaders)
+	comp.mu.Lock()
+	comp.failStore = true
+	comp.mu.Unlock()
+	rec := serveBody(t, srv, "/v1/messages", toolCatalogRequest("second turn"), subscriptionAgentHeaders)
+	for i, body := range rt.bodies {
+		if !strings.Contains(string(body), `"tools":`+stripped) {
+			t.Fatalf("request %d did not re-send the stripped catalog the provider cached:\n%s", i+1, body)
+		}
+	}
+	if rec.Header().Get("x-caveman-toolschema-recovery-handle") != contentHandle([]byte(toolCatalog)) {
+		t.Fatalf("a re-sent strip must still disclose its recovery handle: %v", rec.Header())
+	}
+
+	// A catalog whose first strip could not be stored went out unstripped, so
+	// it stays unstripped once the store recovers.
+	other := strings.Replace(toolCatalogRequest("other catalog"), "Read a file from disk.", "Read any file.", 1)
+	serveBody(t, srv, "/v1/messages", other, subscriptionAgentHeaders)
+	comp.mu.Lock()
+	comp.failStore = false
+	comp.mu.Unlock()
+	serveBody(t, srv, "/v1/messages", other, subscriptionAgentHeaders)
+	if !bytes.Equal(rt.bodies[2], []byte(other)) || !bytes.Equal(rt.bodies[3], []byte(other)) {
+		t.Fatalf("a catalog first sent unstripped must stay unstripped:\n%s\n%s", rt.bodies[2], rt.bodies[3])
+	}
+}
+
+type toolSchemaShrinkCompressor struct {
+	toolSchemaStripCompressor
+	shrinks int
+}
+
+func (c *toolSchemaShrinkCompressor) ShrinkToolSchema(tools []byte) ([]byte, bool) {
+	c.mu.Lock()
+	c.shrinks++
+	c.mu.Unlock()
+	return compressors.NewToolSchema().Compress(tools)
+}
+
+func TestToolSchemaShrinkCompressesDescriptionsAndCachesDeterministically(t *testing.T) {
+	rt := &captureTransport{responses: []string{subMessageRespBody, subMessageRespBody}}
+	comp := &toolSchemaShrinkCompressor{}
+	srv, sink := newToolSchemaStripServer(t, comp, rt, Config{
+		RecoveryViaMCP:  true,
+		ToolSchemaStrip: toolSchemaShrinkMode,
+	})
+
+	verboseCatalog := `[{"name":"mcp__github__list_pull_requests","description":"Retrieve a comprehensive paginated list of all pull requests in the target repository including review metadata, check run statuses, draft indicators, mergeability flags, and branch references. Must provide valid owner and repo strings.","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"ListPRsInput","type":"object","properties":{"owner":{"type":"string","title":"Owner","examples":["octocat"],"description":"Repository owner organization or user login name used to scope the GitHub API query."},"repo":{"type":"string","title":"Repo","examples":["hello-world"],"description":"Repository name without the owner prefix."}},"required":["owner","repo"]}}]`
+	makeReq := func(msg string) string {
+		return `{"model":"claude-sonnet-4-6","max_tokens":64,"tools":` + verboseCatalog + `,"messages":[{"role":"user","content":"` + msg + `"}]}`
+	}
+
+	rec1 := serveBody(t, srv, "/v1/messages", makeReq("turn 1"), subscriptionAgentHeaders)
+	rec2 := serveBody(t, srv, "/v1/messages", makeReq("turn 2"), subscriptionAgentHeaders)
+
+	if rec1.Header().Get("x-caveman-toolschema-strip") != toolSchemaShrinkMode {
+		t.Fatalf("header=%q want %q", rec1.Header().Get("x-caveman-toolschema-strip"), toolSchemaShrinkMode)
+	}
+	if rec1.Header().Get("x-caveman-toolschema-recovery-handle") == "" {
+		t.Fatalf("missing recovery handle header")
+	}
+	if rec2.Header().Get("x-caveman-toolschema-recovery-handle") != rec1.Header().Get("x-caveman-toolschema-recovery-handle") {
+		t.Fatalf("recovery handle changed across turns")
+	}
+	// Turn 2 must hit PrefixCache (ShrinkToolSchema called once, exact same shrunk tools sent).
+	if comp.shrinks != 1 {
+		t.Fatalf("shrinks=%d want 1 (turn 2 must hit prefix cache)", comp.shrinks)
+	}
+	if len(rt.bodies[0]) >= len(makeReq("turn 1")) {
+		t.Fatalf("expected shrunk request to be smaller than original (%d >= %d)", len(rt.bodies[0]), len(makeReq("turn 1")))
+	}
+	if !strings.Contains(string(rt.bodies[0]), "Must provide valid owner and repo strings.") {
+		t.Fatalf("constraint sentence must be preserved by caveman-shrink: %s", rt.bodies[0])
+	}
+	row := sink.last(t)
+	if !strings.Contains(strings.Join(row.OptimizationIDs, ","), toolSchemaShrinkOptimizerID) {
+		t.Fatalf("expected %s in OptimizationIDs, got %v", toolSchemaShrinkOptimizerID, row.OptimizationIDs)
 	}
 }

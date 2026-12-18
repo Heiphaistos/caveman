@@ -113,6 +113,9 @@ func writeRetroUsageFreeSessions(t *testing.T, root string, sessions, repeats in
 
 func newRetroFixture(t *testing.T) retroFixture {
 	t.Helper()
+	previousSinceClock := sinceClock
+	sinceClock = func() time.Time { return time.Date(2026, 8, 16, 0, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { sinceClock = previousSinceClock })
 	fx := retroFixture{claudeRoot: t.TempDir(), codexRoot: t.TempDir(), cwd: t.TempDir()}
 	t.Setenv("CAVEMAN_HOME", t.TempDir())
 	t.Setenv("CAVEMAN_CLAUDE_ROOT", fx.claudeRoot)
@@ -288,7 +291,7 @@ func TestLearnRetroExcludesUsageFreeSessionsFromEveryFamily(t *testing.T) {
 	}
 	found := false
 	for _, c := range retro.Caveats {
-		if strings.Contains(c, "without provider-counted usage") {
+		if strings.Contains(c, "without token counts from the provider") {
 			found = true
 		}
 	}
@@ -310,8 +313,8 @@ func TestLearnRetroFamilyLabelsNameTheirFix(t *testing.T) {
 		t.Fatal("retro block missing")
 	}
 	want := map[string]string{
-		retroFamilyToolOutputs:    "tool outputs (wrap compression)",
-		retroFamilyRepeatedBlocks: "re-pasted context (cavemem offload)",
+		retroFamilyToolOutputs:    "big tool results (compressed by Caveman)",
+		retroFamilyRepeatedBlocks: "repeated text (moved to Caveman memory)",
 	}
 	seen := map[string]bool{}
 	for _, family := range plan.Retro.Families {
@@ -686,7 +689,7 @@ func TestLearnRetroStreamOmitsUndatedRepeatedBlocks(t *testing.T) {
 	}
 	found := false
 	for _, caveat := range retro.Caveats {
-		if strings.Contains(caveat, "without complete transcript timestamps") {
+		if strings.Contains(caveat, "without complete timestamps") {
 			found = true
 		}
 	}
@@ -910,7 +913,7 @@ func TestLearnRetroTimeBoxTruncatesNewestFirst(t *testing.T) {
 	}
 	found := false
 	for _, c := range retro.Caveats {
-		if strings.Contains(c, "time budget") {
+		if strings.Contains(c, "ran out of time") {
 			found = true
 		}
 	}
@@ -957,6 +960,12 @@ func TestBehaviorBudgetCannotErasePartialRetroResult(t *testing.T) {
 	})
 
 	s := openRetroTestStore(t)
+	if _, err := s.db.Exec(`INSERT INTO applied_fixes
+		(sink_id, practice_id, fix_kind, applied_at, before_tokens_per_turn, before_evidence_json, note)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, "config_tax:baseline", "context-compression", "config_tax",
+		base.Add(-time.Hour).UTC().Format(time.RFC3339), 100, `{}`, "deadline fixture"); err != nil {
+		t.Fatal(err)
+	}
 	plan, err := s.BuildLearnPlanWithRetro(fx.cwd, []string{"claude"}, "30d", RetroOptions{
 		Enabled:          true,
 		BehaviorBudgetMS: 100,
@@ -977,12 +986,20 @@ func TestBehaviorBudgetCannotErasePartialRetroResult(t *testing.T) {
 	}
 	foundBehaviorCaveat := false
 	for _, caveat := range plan.Caveats {
-		if strings.Contains(caveat, "base behavioral scan hit its time budget") {
+		if strings.Contains(caveat, "The scan ran out of time, so the Setup Score") {
 			foundBehaviorCaveat = true
 		}
 	}
 	if !foundBehaviorCaveat {
 		t.Fatalf("base truncation caveat missing: %v", plan.Caveats)
+	}
+	if len(plan.Repos) != 0 || len(plan.Confirmed) != 0 {
+		t.Fatalf("deadline-truncated blocks were zero-filled instead of omitted: repos=%+v confirmed=%+v", plan.Repos, plan.Confirmed)
+	}
+	for _, want := range []string{"Per-repository summaries were skipped", "unused CLAUDE.md sections was skipped", "fixes you already applied were skipped"} {
+		if !containsCaveat(plan.Caveats, want) {
+			t.Fatalf("missing %q caveat: %v", want, plan.Caveats)
+		}
 	}
 }
 
@@ -1031,7 +1048,7 @@ func TestRetroDiscoveryDeadlineReturnsMeasuredPartialResult(t *testing.T) {
 	}
 	found := false
 	for _, caveat := range plan.Retro.Caveats {
-		if strings.Contains(caveat, "discovery or scan time budget") {
+		if strings.Contains(caveat, "replay ran out of time while finding or reading files") {
 			found = true
 		}
 	}

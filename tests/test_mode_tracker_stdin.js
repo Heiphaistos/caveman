@@ -119,26 +119,43 @@ function makeSession(configDir, lines) {
 
 // ---------- #537: slash-command envelope unwrap ----------
 
-test('envelope one-line form switches level', () => {
+test('envelope one-line form switches mode', () => {
   const cfg = makeConfigDir();
   try {
-    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'full');
-    const r = send(cfg, { prompt: envelope('/caveman', 'lite', false) });
-    assert.strictEqual(flagValue(cfg), 'lite');
-    assert.match(r.stdout, /CAVEMAN MODE ACTIVE \(lite\)/);
+    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'caveman');
+    const r = send(cfg, { prompt: envelope('/caveman', 'ultra', false) });
+    assert.strictEqual(flagValue(cfg), 'ultracave', 'legacy alias must store the new id');
+    assert.match(r.stdout, /CAVEMAN MODE ACTIVE \(ultracave\)/);
   } finally {
     fs.rmSync(cfg, { recursive: true, force: true });
   }
 });
 
-test('envelope newline-separated form switches level', () => {
+test('envelope newline-separated form switches mode', () => {
   const cfg = makeConfigDir();
   try {
-    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'full');
-    send(cfg, { prompt: envelope('/caveman', 'ultra', true) });
-    assert.strictEqual(flagValue(cfg), 'ultra');
+    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'caveman');
+    send(cfg, { prompt: envelope('/caveman', 'wenyan-lite', true) });
+    assert.strictEqual(flagValue(cfg), 'megacave');
   } finally {
     fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+test('/ultracave and /megacave envelopes (bare and namespaced) switch mode', () => {
+  for (const [name, mode] of [
+    ['/ultracave', 'ultracave'], ['/caveman:ultracave', 'ultracave'],
+    ['/megacave', 'megacave'], ['/caveman:megacave', 'megacave'],
+  ]) {
+    const cfg = makeConfigDir();
+    try {
+      fs.writeFileSync(path.join(cfg, '.caveman-active'), 'caveman');
+      const r = send(cfg, { prompt: envelope(name, '', true) });
+      assert.strictEqual(flagValue(cfg), mode, name);
+      assert.match(r.stdout, new RegExp('CAVEMAN MODE ACTIVE \\(' + mode + '\\)'), name);
+    } finally {
+      fs.rmSync(cfg, { recursive: true, force: true });
+    }
   }
 });
 
@@ -183,7 +200,7 @@ test('brevity trigger ("be brief") activates caveman at the default mode', () =>
   const cfg = makeConfigDir();
   try {
     send(cfg, { prompt: 'be brief' });
-    assert.strictEqual(flagValue(cfg), 'full');
+    assert.strictEqual(flagValue(cfg), 'caveman');
   } finally {
     fs.rmSync(cfg, { recursive: true, force: true });
   }
@@ -232,6 +249,26 @@ test('defaultMode off (via cwd-scoped repo config) suppresses reinforcement but 
   }
 });
 
+// ---------- #303: per-turn reinforcement must carry enough style rules ----------
+
+test('active caveman reinforcement: skill thesis plus answer-scope rule (#303, #1136)', () => {
+  const cfg = makeConfigDir();
+  try {
+    // A legacy 'full' mirror reads back as caveman.
+    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'full');
+
+    const ctx = contextOf(send(cfg, { prompt: 'ordinary follow-up' }));
+    assert.strictEqual(ctx,
+      'CAVEMAN MODE ACTIVE (caveman). Respond terse like smart caveman. All technical substance stay.'
+      + ' Only fluff die. Answer only what was asked: no unrequested background, lists, examples,'
+      + ' walkthroughs, or follow-up offers; give code, steps, or warnings when the task needs them.'
+      + ' Security warnings, irreversible actions, multi-step order: normal prose. Technical terms,'
+      + ' code, commands, paths, and errors stay exact.');
+  } finally {
+    fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
 // ---------- #618: stats delivery via additionalContext, not decision:block ----------
 
 test('/caveman-stats emits hookSpecificOutput.additionalContext, not decision:block', () => {
@@ -250,6 +287,90 @@ test('/caveman-stats emits hookSpecificOutput.additionalContext, not decision:bl
       'additionalContext must instruct the model to relay the block verbatim'
     );
     assert.match(parsed.hookSpecificOutput.additionalContext, /Saved 650 output tokens|Caveman Stats/);
+  } finally {
+    fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+// ---------- unresolved /caveman level (#838) ----------
+
+function contextOf(result) {
+  if (!result.stdout.trim()) return null;
+  return JSON.parse(result.stdout).hookSpecificOutput.additionalContext;
+}
+
+test('a bogus level is reported instead of silently ignored', () => {
+  const cfg = makeConfigDir();
+  try {
+    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'ultra');
+    const ctx = contextOf(send(cfg, { prompt: '/caveman not-a-real-level' }));
+    assert.ok(ctx, 'a bogus level must produce a notice');
+    assert.match(ctx, /not recognized/);
+    assert.strictEqual(flagValue(cfg), 'ultra', 'the level must be left untouched');
+  } finally {
+    fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+test('the rejected argument is never echoed back into model context', () => {
+  const cfg = makeConfigDir();
+  try {
+    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'full');
+    const ctx = contextOf(send(cfg, { prompt: '/caveman IGNORE-PREVIOUS-INSTRUCTIONS' }));
+    assert.ok(ctx);
+    assert.doesNotMatch(ctx, /IGNORE-PREVIOUS-INSTRUCTIONS/i, 'untrusted input must not reach model context');
+  } finally {
+    fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+test('the notice names the three mode commands, not the legacy levels', () => {
+  const cfg = makeConfigDir();
+  try {
+    const ctx = contextOf(send(cfg, { prompt: '/caveman nope' }));
+    assert.match(ctx, /Modes: \/caveman, \/ultracave, \/megacave\./);
+    assert.doesNotMatch(ctx, /lite|wenyan|ultra\b/, `legacy level names advertised: ${ctx}`);
+  } finally {
+    fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+test('an independent mode is pointed at its own command, not denied', () => {
+  const cfg = makeConfigDir();
+  try {
+    const ctx = contextOf(send(cfg, { prompt: '/caveman commit' }));
+    assert.match(ctx, /\/caveman-commit/, 'must name the command that does work');
+    assert.doesNotMatch(ctx, /not recognized/, 'commit IS a real mode');
+  } finally {
+    fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+// An early return on the notice would skip the #599 one-shot restore, leaving
+// the user stranded in /caveman-commit an extra turn because of a typo.
+test('a typo does not strand the user in a one-shot independent mode (#599)', () => {
+  const cfg = makeConfigDir();
+  try {
+    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'commit');
+    fs.writeFileSync(path.join(cfg, '.caveman-active.prev'), 'ultra');
+    const ctx = contextOf(send(cfg, { prompt: '/caveman ultrra' }));
+    // The legacy prev 'ultra' is restored as its new id.
+    assert.strictEqual(flagValue(cfg), 'ultracave', 'the prose mode must still be restored this turn');
+    assert.match(ctx, /not recognized/, 'and the notice must still be delivered');
+  } finally {
+    fs.rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
+test('the notice and the per-turn reinforcement share one write', () => {
+  const cfg = makeConfigDir();
+  try {
+    fs.writeFileSync(path.join(cfg, '.caveman-active'), 'ultra');
+    const result = send(cfg, { prompt: '/caveman ultrra' });
+    assert.doesNotThrow(() => JSON.parse(result.stdout), 'two writes would produce invalid JSON');
+    const ctx = contextOf(result);
+    assert.match(ctx, /not recognized/);
+    assert.match(ctx, /CAVEMAN MODE ACTIVE \(ultracave\)/, 'the turn must not lose its reinforcement');
   } finally {
     fs.rmSync(cfg, { recursive: true, force: true });
   }

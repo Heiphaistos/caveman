@@ -4,8 +4,7 @@ import "github.com/JuliusBrussee/caveman/proxy/providers"
 
 // Adapter is the AWS Bedrock gateway adapter. It embeds the shared Base and adds
 // Bedrock API-key/IAM authentication, a region/model allowlist, and
-// Bedrock-shaped usage parsing. See ADR 0013 (supersedes ADR 0007, which scoped
-// Bedrock SDK-only).
+// Bedrock-shaped usage parsing.
 //
 // Bedrock signs the exact post-transform upstream request and parses
 // Bedrock-shaped usage. Its only provider-native transform is the opt-in
@@ -23,6 +22,7 @@ type Adapter struct {
 //	POST /bedrock/model/{modelId}/invoke-with-response-stream
 //	POST /bedrock/model/{modelId}/converse
 //	POST /bedrock/model/{modelId}/converse-stream
+//	POST /bedrock/model/{modelId}/count-tokens
 //	POST /bedrock/anthropic/v1/messages
 //	POST /bedrock/anthropic/v1/messages/count_tokens
 var Routes = []string{"/bedrock/model/", "/bedrock/anthropic/"}

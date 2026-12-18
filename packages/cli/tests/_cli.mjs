@@ -11,19 +11,39 @@ export function isolatedCliEnv(extra = {}) {
   const home = mkdtempSync(join(tmpdir(), "caveman-cli-"));
   const bin = join(home, "bin");
   mkdirSync(bin, { recursive: true });
-  const noop = join(bin, "noop");
-  writeFileSync(noop, `#!/bin/sh
+  // Windows resolves executables through PATHEXT and has no shebang support, so
+  // an extensionless /bin/sh stub is not spawnable there at all — the same fact
+  // as #834. Ship the stub as a .cmd so the product resolves it the way it
+  // resolves a real Windows binary.
+  const isWindows = process.platform === "win32";
+  const noop = join(bin, isWindows ? "noop.cmd" : "noop");
+  if (isWindows) {
+    writeFileSync(noop, [
+      "@echo off",
+      'if "%~1"=="version" if "%~2"=="--json" echo {"version":"test","capabilities":["run_state","mcp_recovery"]}',
+      "exit /b 0",
+      "",
+    ].join("\r\n"));
+  } else {
+    writeFileSync(noop, `#!/bin/sh
 if [ "$1" = "version" ] && [ "$2" = "--json" ]; then
   printf '%s\\n' '{"version":"test","capabilities":["run_state","mcp_recovery"]}'
 fi
 exit 0
 `, { mode: 0o755 });
-  chmodSync(noop, 0o755);
+    chmodSync(noop, 0o755);
+  }
   return {
     home,
     env: {
       ...process.env,
       HOME: home,
+      USERPROFILE: home,
+      CLAUDE_CONFIG_DIR: "",
+      CODEX_HOME: "",
+      GEMINI_CLI_HOME: "",
+      HERMES_HOME: "",
+      XDG_CONFIG_HOME: join(home, ".config"),
       CAVEMAN_HOME: home,
       CAVE_NO_KEYCHAIN: "1",
       NO_COLOR: "1",
@@ -36,7 +56,7 @@ exit 0
       ...extra,
     },
     cleanup() {
-      rmSync(home, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }
@@ -129,6 +149,13 @@ export async function runCliWithApi(argv, options = {}) {
   await options.prepare?.({ home: isolated.home, env: isolated.env });
   try {
     const result = await runCli(argv, { ...options, env: isolated.env });
+    // Telemetry arrives from detached children after the CLI exits.
+    if (options.telemetry) {
+      for (let waited = 0; !requests.some((r) => r.path === "/telemetry/cli") && waited < 5000; waited += 50) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
     return { ...result, requests };
   } finally {
     for (const socket of sockets) socket.destroy();

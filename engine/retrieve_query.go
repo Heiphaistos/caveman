@@ -48,6 +48,9 @@ func (e *Engine) RetrieveQuery(handle, query string) ([]byte, error) {
 	return original, nil
 }
 
+// NarrowToQuery is narrowToQuery for content held outside CCR (middleware originals).
+func NarrowToQuery(content []byte, query string) ([]byte, bool) { return narrowToQuery(content, query) }
+
 // narrowToQuery splits stored content into whole units, BM25-ranks them against
 // the query, and returns the relevant ones in their original order, marking every
 // gap. ok is false when the content cannot be decomposed into units or nothing
@@ -118,7 +121,7 @@ func retrievalUnits(content []byte) ([]string, string) {
 	var root any
 	decoder := json.NewDecoder(bytes.NewReader(content))
 	decoder.UseNumber()
-	if err := decoder.Decode(&root); err == nil && !decoder.More() {
+	if err := decoder.Decode(&root); err == nil && decoder.Decode(new(any)) == io.EOF {
 		// JSON units are complete object records, never bare values taken from a
 		// field named content/text. Those names are ordinary tool-output fields;
 		// extracting their strings would orphan them from record ids and recreate
@@ -257,5 +260,56 @@ func splitSections(text string) []string {
 	if strings.Contains(text, "\n\n") {
 		return strings.Split(text, "\n\n")
 	}
-	return strings.Split(text, "\n")
+	// Claude Code Read tool outputs carry line-number gutters ("     2→") even on
+	// blank lines, so raw "\n\n" never appears. Split on gutter-blank lines so
+	// targeted caveman_retrieve(query=...) returns complete functions/paragraphs
+	// instead of single-line fragments.
+	lines := strings.Split(text, "\n")
+	guttered, gutterBlanks := 0, 0
+	for _, ln := range lines {
+		if body, ok := stripReadGutterLine(ln); ok {
+			guttered++
+			if strings.TrimSpace(body) == "" {
+				gutterBlanks++
+			}
+		}
+	}
+	if guttered >= 4 && gutterBlanks >= 1 {
+		var secs []string
+		var cur []string
+		for _, ln := range lines {
+			if body, ok := stripReadGutterLine(ln); ok && strings.TrimSpace(body) == "" {
+				if len(cur) > 0 {
+					secs = append(secs, strings.Join(cur, "\n"))
+					cur = cur[:0]
+				}
+				continue
+			}
+			cur = append(cur, ln)
+		}
+		if len(cur) > 0 {
+			secs = append(secs, strings.Join(cur, "\n"))
+		}
+		if len(secs) > 1 {
+			return secs
+		}
+	}
+	return lines
+}
+
+func stripReadGutterLine(ln string) (string, bool) {
+	idx := strings.Index(ln, "→")
+	if idx <= 0 || idx > 10 {
+		return "", false
+	}
+	prefix := strings.TrimSpace(ln[:idx])
+	if len(prefix) == 0 {
+		return "", false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] < '0' || prefix[i] > '9' {
+			return "", false
+		}
+	}
+	return ln[idx+len("→"):], true
 }

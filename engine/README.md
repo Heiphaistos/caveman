@@ -45,12 +45,13 @@ smaller context + recovery handle
 ```
 
 `Compress`, `Retrieve`, `Detect`, and `Stats` form stable core API used by proxy,
-CLI, SDKs, MCP server, and WASM build. Default registry has 14 compressors,
-including JSON, logs, code, diffs, search results, HTML, tables, config, terminal
-output, tool schemas, TOON, accessibility trees, and repetition.
+CLI, SDKs, MCP server, and WASM build. Default registry has 16 compressors:
+JSON, logs, test reports, code, diffs, search results, text, HTML, tables, config,
+tool schemas, tool-schema annotations, TOON, accessibility trees, repetition, and
+terminal output.
 
-`record` mode never transforms. Unknown modes fail closed to `record`. Unknown
-graders fail with `passed: false`.
+`record` mode never transforms, and unknown modes fail closed to `record`.
+Unknown graders return `passed: false`.
 
 ## Engine CLI
 
@@ -71,15 +72,16 @@ Commands reading stdin enforce a 64 MiB input limit and fail with
 
 Persistent CCR storage retains at most 512 MiB of payloads by default. Set
 `CAVEMAN_CCR_MAX_BYTES` to a positive byte count before startup to choose a
-different cap. At cap, new lossy transforms fail closed to original-byte
-pass-through; existing handles are never evicted and remain recoverable.
+different cap. At cap, a refused write first frees room by consolidating
+duplicate repository maps and expiring typed objects of long-ended sessions
+(see `docs/technical/context-recovery.md`); if nothing can be freed, new lossy
+transforms fail closed to original-byte pass-through. Blob handles are never
+evicted.
 
-Engine source ships under BSL 1.1. It is source-available, not OSI Open Source
-before Change Date 2030-06-21; first-party self-hosted production is permitted.
-Agent SDK, thin CLI, contracts, evals, and other adoption surfaces are MIT.
+Engine source ships under Apache-2.0, like the rest of the repository. See
+`LICENSE` and `../LICENSING.md`.
 
-Build/test inside this repository:
-`make product-build PRODUCT=engine` / `make product-test PRODUCT=engine`.
+Build and test from the repository root:
+`go build ./engine/...` and `go test ./engine/...`.
 
-Spec: [Engine PRD](../../docs/prd/02-caveman-engine.md) · registry id `engine` in
-[PRODUCTS.yaml](../../PRODUCTS.yaml).
+Registry id: `engine`.

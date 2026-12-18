@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/JuliusBrussee/caveman/engine/ccr"
+	"github.com/JuliusBrussee/caveman/proxy/internal/repointel"
 	"github.com/JuliusBrussee/caveman/proxy/internal/sessionusage"
 )
 
@@ -441,6 +442,162 @@ func TestFullProfileWarmsRepositoryMapAndInjectsTypedTaskEvidence(t *testing.T) 
 	}
 }
 
+func waitForRepositoryMap(t *testing.T, store *ccr.Store, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		objects, err := store.ListSessionObjects(sessionID, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if containsType(objects, ccr.ObjectRepositoryMap) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("repository map did not warm: %+v", objects)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRenderRepositoryEvidenceShowsOnlyDirectMatches(t *testing.T) {
+	ref := "ccr://ccr_obj_09f4b7e4dd159d2070fb87854ab9b67f"
+	for _, tc := range []struct {
+		name   string
+		bundle repointel.Bundle
+	}{
+		{"metadata only", repointel.Bundle{
+			Strength: repointel.StrengthMetadata,
+			Items:    []repointel.EvidenceItem{{Path: "lib/python3.14/xml/sax/xmlreader.py", LineStart: 107, Reasons: []string{"BM25 metadata relevance"}}},
+		}},
+		{"no items", repointel.Bundle{Strength: repointel.StrengthNone}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renderRepositoryEvidence(tc.bundle, ref); got != "" {
+				t.Fatalf("low-confidence bundle still injected a claim: %q", got)
+			}
+		})
+	}
+
+	mixed := repointel.Bundle{
+		Strength: repointel.StrengthDirect,
+		Items: []repointel.EvidenceItem{
+			{Path: "src/auth/rotate.go", LineStart: 12, Direct: true, Reasons: []string{"symbol matches task terms"}},
+			{Path: "internal/unrelated.go", Reasons: []string{"BM25 metadata relevance"}},
+		},
+		Scout: repointel.ScoutDecision{Status: repointel.ScoutNotConfigured, Recommended: true},
+	}
+	got := renderRepositoryEvidence(mixed, ref)
+	if !strings.Contains(got, "src/auth/rotate.go:12") {
+		t.Fatalf("direct hit dropped even though scout is unconfigured: %q", got)
+	}
+	if strings.Contains(got, "internal/unrelated.go") {
+		t.Fatalf("metadata-only item rendered alongside direct hit: %q", got)
+	}
+}
+
+func TestRepositoryEvidenceInjectsNothingWithoutDirectMatch(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "handler.go"), []byte("package main\n\nfunc Serve() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := ccr.Open(filepath.Join(t.TempDir(), "weak-evidence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	runtime := New(store)
+	session := Session{ID: "weak-evidence", CWD: root, RepositoryState: "git:weak"}
+	if _, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+		Session: session, Event: Event{Type: "session.start"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRepositoryMap(t, store, session.ID)
+	response, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+		Session: session, Event: Event{Type: "prompt.submit"}, Prompt: &PayloadDigest{Bytes: 20, SHA256: "sha256:weak"},
+		TaskProfile: &TaskProfile{Type: "bugfix", Terms: []string{"unrelatedterm"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(response.Context, "Likely implementation path") || strings.Contains(response.Context, "ccr://") {
+		t.Fatalf("weak evidence injected a path claim: %q", response.Context)
+	}
+	if response.RecoveryRef != "" {
+		t.Fatalf("weak evidence still published a recovery handle: %q", response.RecoveryRef)
+	}
+	objects, err := store.ListSessionObjects(session.ID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsType(objects, ccr.ObjectEvidenceBundle) {
+		t.Fatalf("weak evidence bundle must not be recorded as shown evidence: %+v", objects)
+	}
+
+	// Positive control: the same warmed session must still inject when a term
+	// actually matches, so the assertions above cannot pass on a dead path.
+	matched, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+		Session: session, Event: Event{Type: "prompt.submit"}, Prompt: &PayloadDigest{Bytes: 20, SHA256: "sha256:matched"},
+		TaskProfile: &TaskProfile{Type: "bugfix", Terms: []string{"handler"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(matched.Context, "handler.go") || matched.RecoveryRef == "" {
+		t.Fatalf("direct match must still inject evidence: context=%q ref=%q", matched.Context, matched.RecoveryRef)
+	}
+}
+
+func TestRepositoryEvidenceIgnoresPixiVendorTree(t *testing.T) {
+	root := t.TempDir()
+	write := func(path, body string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("src/proxy.py", "def proxy():\n    return 1\n")
+	write(".pixi/envs/default/conda-meta/history", "")
+	write(".pixi/envs/default/lib/python3.14/site-packages/zmq/devices/proxydevice.py", "class ProxyDevice:\n    pass\n")
+	write(".pixi/envs/default/lib/python3.14/xml/sax/xmlreader.py", "class XMLReader:\n    def parse(self):\n        pass\n")
+	store, err := ccr.Open(filepath.Join(t.TempDir(), "pixi-evidence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	runtime := New(store)
+	session := Session{ID: "pixi-evidence", CWD: root, RepositoryState: "git:pixi"}
+	if _, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+		Session: session, Event: Event{Type: "session.start"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRepositoryMap(t, store, session.ID)
+	response, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+		Session: session, Event: Event{Type: "prompt.submit"}, Prompt: &PayloadDigest{Bytes: 40, SHA256: "sha256:proxy-prompt"},
+		TaskProfile: &TaskProfile{Type: "bugfix", Terms: []string{"proxy"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(response.Context, ".pixi") || strings.Contains(response.Context, "proxydevice.py") || strings.Contains(response.Context, "xmlreader.py") {
+		t.Fatalf("injected pixi/vendored path: %q", response.Context)
+	}
+	if !strings.Contains(response.Context, "src/proxy.py") {
+		t.Fatalf("project source missing from evidence: %q", response.Context)
+	}
+}
+
 func TestRepositoryIntelligenceAblationIsMechanismReal(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
@@ -553,7 +710,7 @@ func TestSessionEndWritesHonestReceiptOutsideModelContext(t *testing.T) {
 		CostBasis: "catalog_list_price_subtotal_provider_complete_priced_rows", SavingsBasis: "inferred_standalone_not_verified",
 	}})
 	session := Session{ID: "claude:host-9", HostSessionID: "host-9"}
-	large := []byte(strings.Repeat("safe result\n", 300))
+	large := []byte(strings.Repeat("safe result\n", 400))
 	if _, err := runtime.Handle(context.Background(), Request{
 		ProtocolVersion: 1,
 		Agent:           Agent{ID: "claude"},
@@ -715,7 +872,7 @@ func TestDeferredMaskIsInjectedOnceForHostsWithoutDirectOutputRewrite(t *testing
 	defer store.Close()
 	runtime := New(store)
 	session := Session{ID: "codex:deferred-mask"}
-	large := []byte(strings.Repeat("bounded output\n", 200))
+	large := []byte(strings.Repeat("bounded output\n", 300))
 	after, err := runtime.Handle(context.Background(), Request{
 		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "codex"},
 		Session: session, Event: Event{Type: "tool.after"},
@@ -960,7 +1117,7 @@ func TestRuntimeFailsClosedOnUnknownProtocolOrEvent(t *testing.T) {
 	}
 }
 
-func TestRuntimeIdleLifecycleTracksSessionsAndRecoversFromMissingEnd(t *testing.T) {
+func TestRuntimeTracksSessionsUntilSessionEnd(t *testing.T) {
 	store, err := ccr.OpenMemory()
 	if err != nil {
 		t.Fatal(err)
@@ -976,16 +1133,6 @@ func TestRuntimeIdleLifecycleTracksSessionsAndRecoversFromMissingEnd(t *testing.
 	if active, _ := runtime.IdleSnapshot(); active != 1 {
 		t.Fatalf("active sessions = %d, want 1", active)
 	}
-	started := time.Now()
-	if !runtime.WaitForIdle(context.Background(), 30*time.Millisecond) {
-		t.Fatal("crashed session without SessionEnd must eventually idle")
-	}
-	if elapsed := time.Since(started); elapsed < 25*time.Millisecond {
-		t.Fatalf("idle returned too early: %v", elapsed)
-	}
-	if active, _ := runtime.IdleSnapshot(); active != 0 {
-		t.Fatalf("expired sessions = %d, want 0", active)
-	}
 
 	if _, err := runtime.Handle(context.Background(), Request{
 		ProtocolVersion: 1, Agent: Agent{ID: "claude"}, Session: session, Event: Event{Type: "session.start"},
@@ -999,6 +1146,28 @@ func TestRuntimeIdleLifecycleTracksSessionsAndRecoversFromMissingEnd(t *testing.
 	}
 	if active, _ := runtime.IdleSnapshot(); active != 0 {
 		t.Fatalf("SessionEnd left %d active sessions", active)
+	}
+}
+
+// Keepalive is the CLI's heartbeat for older proxies that still idle-exit. It
+// must move lastActivity without touching session accounting: a beat is activity
+// only, and counting it as a session would keep a dead wrap's proxy alive.
+func TestKeepaliveMarksActivityWithoutOpeningASession(t *testing.T) {
+	store, err := ccr.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	runtime := New(store)
+	_, before := runtime.IdleSnapshot()
+	time.Sleep(2 * time.Millisecond)
+	runtime.Keepalive()
+	active, after := runtime.IdleSnapshot()
+	if active != 0 {
+		t.Fatalf("Keepalive opened %d sessions", active)
+	}
+	if !after.After(before) {
+		t.Fatalf("Keepalive did not advance last activity: %v then %v", before, after)
 	}
 }
 
@@ -1168,6 +1337,44 @@ func TestRepeatLoopHintsOnceEscalatesOnceAndNeverFloods(t *testing.T) {
 	}
 }
 
+func TestOpenCodeSkipsEphemeralReuseHintsAndRecordsWhy(t *testing.T) {
+	store, err := ccr.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	runtime := New(store)
+	session := Session{ID: "opencode-cache-safe"}
+	original := []byte("exact current observation")
+	after, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, Agent: Agent{ID: "opencode"}, Session: session, Event: Event{Type: "tool.after"},
+		Tool: &Tool{Name: "read_file", InputState: "sha256:auth-v1", Input: json.RawMessage(`{"path":"src/auth.go"}`), Output: original},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		before, err := runtime.Handle(context.Background(), Request{
+			ProtocolVersion: 1, Agent: Agent{ID: "opencode"}, Session: session, Event: Event{Type: "tool.before", TimestampMS: int64(i + 1)},
+			Tool: &Tool{Name: "read_file", InputState: "sha256:auth-v1", Input: json.RawMessage(`{"path":"src/auth.go"}`)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.Action != "allow" || before.Context != "" || before.RecoveryRef != "" || !before.FailOpen {
+			t.Fatalf("OpenCode tools must proceed without ephemeral system guidance: %+v", before)
+		}
+		explanation, err := ExplainDecision(store, before.DecisionID)
+		if err != nil || explanation.Reason != "reuse_hint_skipped_cache_safety" {
+			t.Fatalf("cache-safety skip must remain visible in the decision ledger: explanation=%+v err=%v", explanation, err)
+		}
+	}
+	object, err := store.GetObject(trimCCRReference(after.RecoveryRef))
+	if err != nil || !bytes.Equal(object.Data, original) {
+		t.Fatalf("exact tool recovery must remain available: object=%+v err=%v", object, err)
+	}
+}
+
 func TestExplainDecisionReturnsDeterministicBasisWithoutRawOutput(t *testing.T) {
 	store, err := ccr.OpenMemory()
 	if err != nil {
@@ -1211,4 +1418,259 @@ func containsType(objects []ccr.Object, objectType ccr.ObjectType) bool {
 		}
 	}
 	return false
+}
+
+// The rendered block drops metadata-only items, but the ccr:// handle it hands
+// the model must not carry them either: retrieving the bundle is one step away,
+// and the handle reads as authoritative.
+func TestStoredEvidenceBundleCarriesOnlyDirectItems(t *testing.T) {
+	root := t.TempDir()
+	// `handler.go` matches the term in its own name; `handler/serve.go` matches
+	// only because an ancestor directory does, which is the ranking that pointed
+	// at unrelated files. Fillers keep BM25 IDF positive.
+	files := map[string]string{
+		"handler.go":       "package main\n\nfunc Serve() {}\n",
+		"handler/serve.go": "package handler\n\nfunc Relay() {}\n",
+	}
+	for index := 0; index < 12; index++ {
+		files[filepath.Join("pkg", fmt.Sprintf("filler%d", index), "mod.go")] = "package filler\n"
+	}
+	for name, body := range files {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := ccr.Open(filepath.Join(t.TempDir(), "direct-only.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	runtime := New(store)
+	session := Session{ID: "direct-only", CWD: root, RepositoryState: "git:direct-only"}
+	if _, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+		Session: session, Event: Event{Type: "session.start"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRepositoryMap(t, store, session.ID)
+	response, err := runtime.Handle(context.Background(), Request{
+		ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+		Session: session, Event: Event{Type: "prompt.submit"}, Prompt: &PayloadDigest{Bytes: 20, SHA256: "sha256:direct"},
+		TaskProfile: &TaskProfile{Type: "bugfix", Terms: []string{"handler"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.RecoveryRef == "" {
+		t.Fatal("direct match published no recovery handle")
+	}
+	object, err := store.GetObject(strings.TrimPrefix(response.RecoveryRef, "ccr://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bundle repointel.Bundle
+	if err := json.Unmarshal(object.Data, &bundle); err != nil {
+		t.Fatal(err)
+	}
+	if len(bundle.Items) == 0 {
+		t.Fatal("stored bundle has no items")
+	}
+	for _, item := range bundle.Items {
+		if !item.Direct {
+			t.Fatalf("metadata-only item stored behind the ccr:// handle: %+v", item)
+		}
+	}
+}
+
+func TestPersistentRuntimePrunesAbandonedCorrelationEntries(t *testing.T) {
+	store, err := ccr.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := New(store)
+	r.activeSessions["abandoned"] = sessionActivity{At: time.Now().Add(-time.Hour)}
+	r.activeSessions["recent"] = sessionActivity{At: time.Now()}
+	_, err = r.Handle(context.Background(), Request{
+		ProtocolVersion: 1, Agent: Agent{ID: "claude", Surface: "cli"},
+		Session: Session{ID: "new"}, Event: Event{Type: "prompt.submit"}, PolicyMode: "record",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.activeSessions["abandoned"]; ok {
+		t.Fatal("abandoned session retained forever")
+	}
+	if active, _ := r.IdleSnapshot(); active != 2 {
+		t.Fatalf("active correlation entries = %d, want recent and new", active)
+	}
+}
+
+func TestRepositoryStatePrunedAfterIdleWindow(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "handler.go"), []byte("package main\n\nfunc Serve() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := ccr.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := New(store)
+
+	start := func(sessionID, repoState string) Session {
+		session := Session{ID: sessionID, CWD: root, RepositoryState: repoState}
+		if _, err := r.Handle(context.Background(), Request{
+			ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+			Session: session, Event: Event{Type: "session.start"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitForRepositoryMap(t, store, sessionID)
+		if _, err := r.Handle(context.Background(), Request{
+			ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+			Session: session, Event: Event{Type: "session.end"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+
+	stale := start("stale-session", "git:stale")
+	recent := start("recent-session", "git:recent")
+	staleKey := repositoryKey(stale)
+	recentKey := repositoryKey(recent)
+
+	// Backdate only the stale session, same as activeSessions above. The recent
+	// session stays untouched as the positive control.
+	r.repositoryMu.Lock()
+	entry, ok := r.repositoryMaps[staleKey]
+	if !ok {
+		r.repositoryMu.Unlock()
+		t.Fatal("stale session has no repositoryMaps entry to age")
+	}
+	entry.lastAccess.Store(time.Now().Add(-2 * repositoryPruneWindow).UnixNano())
+	r.repositoryEnded[stale.ID] = time.Now().Add(-2 * repositoryPruneWindow)
+	r.repositoryMu.Unlock()
+
+	// Drive one more request so Handle's lazy prune runs; there is no
+	// background ticker for this state, mirroring activeSessions.
+	if _, err := r.Handle(context.Background(), Request{
+		ProtocolVersion: 1, Agent: Agent{ID: "claude", Surface: "cli"},
+		Session: Session{ID: "unrelated-poke"}, Event: Event{Type: "prompt.submit"}, PolicyMode: "record",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.repositoryMu.RLock()
+	_, staleEndedThere := r.repositoryEnded[stale.ID]
+	_, staleRefThere := r.repositorySessionRefs[stale.ID]
+	_, staleMapThere := r.repositoryMaps[staleKey]
+	_, recentEndedThere := r.repositoryEnded[recent.ID]
+	_, recentRefThere := r.repositorySessionRefs[recent.ID]
+	_, recentMapThere := r.repositoryMaps[recentKey]
+	r.repositoryMu.RUnlock()
+
+	if staleEndedThere || staleRefThere || staleMapThere {
+		t.Fatalf("stale repository-evidence bookkeeping not pruned: ended=%v ref=%v map=%v",
+			staleEndedThere, staleRefThere, staleMapThere)
+	}
+	if !recentEndedThere || !recentRefThere || !recentMapThere {
+		t.Fatalf("recent repository-evidence bookkeeping incorrectly pruned: ended=%v ref=%v map=%v",
+			recentEndedThere, recentRefThere, recentMapThere)
+	}
+}
+
+// A host can disappear without ever sending session.end. repositoryEnded is
+// only written by session.end, so a ref prune keyed off it alone keeps one
+// entry per abandoned session forever — the same failure mode the activeSessions
+// sweep in Handle already guards against.
+func TestAbandonedSessionRepositoryRefsPrunedAfterIdleWindow(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "handler.go"), []byte("package main\n\nfunc Serve() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := ccr.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := New(store)
+
+	start := func(sessionID, repoState string) {
+		session := Session{ID: sessionID, CWD: root, RepositoryState: repoState}
+		if _, err := r.Handle(context.Background(), Request{
+			ProtocolVersion: 1, PolicyMode: "safe", Profile: "full-safe", Agent: Agent{ID: "claude"},
+			Session: session, Event: Event{Type: "session.start"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitForRepositoryMap(t, store, sessionID)
+		// Deliberately no session.end.
+	}
+	start("abandoned-session", "git:abandoned")
+	start("live-session", "git:live")
+
+	// Age only the abandoned session's ref. The live session is the positive
+	// control: a ref must never be pruned out from under a session still asking.
+	r.repositoryMu.Lock()
+	ref, ok := r.repositorySessionRefs["abandoned-session"]
+	if !ok {
+		r.repositoryMu.Unlock()
+		t.Fatal("abandoned session has no repositorySessionRefs entry to age")
+	}
+	ref.at = time.Now().Add(-2 * repositoryPruneWindow)
+	r.repositorySessionRefs["abandoned-session"] = ref
+	r.repositoryMu.Unlock()
+
+	if _, err := r.Handle(context.Background(), Request{
+		ProtocolVersion: 1, Agent: Agent{ID: "claude", Surface: "cli"},
+		Session: Session{ID: "unrelated-poke"}, Event: Event{Type: "prompt.submit"}, PolicyMode: "record",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.repositoryMu.RLock()
+	_, abandonedThere := r.repositorySessionRefs["abandoned-session"]
+	_, liveThere := r.repositorySessionRefs["live-session"]
+	r.repositoryMu.RUnlock()
+	if abandonedThere {
+		t.Fatal("repositorySessionRefs retained for a session that never sent session.end")
+	}
+	if !liveThere {
+		t.Fatal("repositorySessionRefs pruned for a session still inside the idle window")
+	}
+}
+
+// A session or prompt start runs OnTurnStart (the Cloud link warms its route
+// path before the model request); no other event does.
+func TestTurnStartsRunOnTurnStart(t *testing.T) {
+	store, err := ccr.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	runtime := New(store)
+	var starts []string
+	event := ""
+	runtime.OnTurnStart = func() { starts = append(starts, event) }
+	for _, event = range []string{"session.start", "tool.before", "prompt.submit", "turn.stop", "session.end"} {
+		if _, err := runtime.Handle(context.Background(), Request{
+			ProtocolVersion: 1, PolicyMode: "record",
+			Agent:   Agent{ID: "codex", Version: "1.0", Surface: "cli"},
+			Session: Session{ID: "s1", CWD: "/repo"},
+			Event:   Event{Type: event},
+			Tool:    &Tool{Name: "Bash"},
+		}); err != nil {
+			t.Fatalf("%s: %v", event, err)
+		}
+	}
+	if got := strings.Join(starts, ","); got != "session.start,prompt.submit" {
+		t.Fatalf("OnTurnStart ran on %q", got)
+	}
 }

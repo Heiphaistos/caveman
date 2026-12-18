@@ -23,14 +23,19 @@ var annotationDropKeys = map[string]bool{
 // envelopeSchemaKeys are the tool-definition fields whose value is a JSON Schema.
 // They are the ONLY doors from a tool envelope into strippable territory.
 var envelopeSchemaKeys = map[string]bool{
-	"input_schema": true,
-	"inputSchema":  true,
-	"parameters":   true,
+	"input_schema":         true,
+	"inputSchema":          true,
+	"parameters":           true,
+	"parametersJsonSchema": true,
 }
 
 // envelopeNestKeys are tool-definition fields that wrap another tool envelope —
-// the OpenAI `{"type":"function","function":{…}}` shape.
-var envelopeNestKeys = map[string]bool{"function": true}
+// the OpenAI `{"type":"function","function":{…}}` shape and Gemini's
+// `{"functionDeclarations":[{…}]}` array.
+var envelopeNestKeys = map[string]bool{
+	"function":             true,
+	"functionDeclarations": true,
+}
 
 // schemaNameMapKeys are schema keywords whose object value is keyed by
 // USER-DEFINED names. A member named "title" inside one of these is a property or
@@ -396,7 +401,7 @@ func isJSONDelimiter(c byte) bool {
 // path. S4 is the honest class: it is the class defined as altering model-visible
 // bytes, and its safety.Info.RequiresCCR forces the original into the recovery
 // store before the transform may ship. That recovery requirement is exactly the
-// local-wrap promotion clause of ADR 0024 §2 (local wrap: recovery + CCR), the
+// local-wrap promotion clause (local wrap: recovery + CCR), the
 // only clause under which this lever may ever default on. Unlike TOON it is not
 // lossless-to-model: the dropped annotations are recoverable from CCR, never from
 // the emitted bytes.

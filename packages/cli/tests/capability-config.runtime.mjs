@@ -19,11 +19,12 @@ function validEntitlement() {
   };
 }
 
+// The global config lives at $CAVEMAN_HOME/cloud.json (isolatedCliEnv sets
+// CAVEMAN_HOME to the temp home).
 function writeGlobal(home, value) {
-  const dir = join(home, ".caveman-cloud");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "config.json"), JSON.stringify(value, null, 2), { mode: 0o600 });
-  return join(dir, "config.json");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "cloud.json"), JSON.stringify(value, null, 2), { mode: 0o600 });
+  return join(home, "cloud.json");
 }
 
 function startEnvHarness(config, { yaml, overlay, extraEnv = {} } = {}) {
@@ -35,7 +36,8 @@ import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
   mode: process.env.CAVEMAN_MODE || "<unset>",
   entitled: process.env.CAVEMAN_WRAP_ENTITLED || "<unset>",
-  recovery: process.env.CAVEMAN_RECOVERY || "<unset>"
+  recovery: process.env.CAVEMAN_RECOVERY || "<unset>",
+  toon: process.env.CAVE_ENGINE_TOON ?? "<unset>"
 }));
 `, { mode: 0o755 });
   isolated.env.CAVEMAN_PROXY_BIN = proxy;
@@ -105,7 +107,7 @@ test("project overlay cannot change mode or forge account state at start door", 
     const out = await runStart(harness);
     assert.equal(out.code, 0, out.stderr);
     assert.equal(out.proxyEnv.mode, "compress");
-    // ADR 0031: there is no account signal in the child env at all any more.
+    // There is no account signal in the child env at all any more.
     assert.equal(out.proxyEnv.entitled, "<unset>");
     const persisted = JSON.parse(readFileSync(harness.configPath, "utf8"));
     assert.equal(persisted.wrapEntitlement.entitled, true);
@@ -125,6 +127,55 @@ test("config set invalid mode exits 2 and leaves file byte-identical", async () 
     assert.equal(out.code, 2);
     assert.equal(out.stderr, 'not a mode: "observe" — valid: compress | record | pixel\n');
     assert.deepEqual(readFileSync(path), before);
+  } finally {
+    isolated.cleanup();
+  }
+});
+
+test("config set refuses to replace an unparseable cloud.json and keeps a BOM file's keys", async () => {
+  const isolated = isolatedCliEnv();
+  const path = join(isolated.home, "cloud.json");
+  try {
+    // A hand edit left a trailing comma: the write must name the file and touch nothing.
+    writeFileSync(path, '{"tokenStore":"file","telemetry":{"enabled":false,"decidedAt":"2026-10-01T00:00:00.000Z","promptVersion":3},}\n');
+    const before = readFileSync(path);
+    const bad = await runCli(["config", "set", "think.mode", "compress"], { env: isolated.env, prefix: "tools" });
+    assert.equal(bad.code, 1, bad.stderr);
+    assert.ok(bad.stderr.includes(path), bad.stderr);
+    assert.deepEqual(readFileSync(path), before);
+    // PowerShell's UTF-8 writes a BOM; that alone is not a broken file.
+    writeFileSync(path, `\ufeff${JSON.stringify({ tokenStore: "file", deviceId: "device-stable" })}`);
+    const bom = await runCli(["config", "set", "think.mode", "compress"], { env: isolated.env, prefix: "tools" });
+    assert.equal(bom.code, 0, bom.stderr);
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(parsed.tokenStore, "file");
+    assert.equal(parsed.deviceId, "device-stable");
+    assert.equal(parsed.think.mode, "compress");
+  } finally {
+    isolated.cleanup();
+  }
+});
+
+test("a broken cloud.json is named, never a raw SyntaxError: writes refuse, reads carry on", async () => {
+  const isolated = isolatedCliEnv();
+  const path = join(isolated.home, "cloud.json");
+  try {
+    writeFileSync(path, '{"tokenStore":"file","telemetry":{"enabled":false,"decidedAt":"2026-10-01T00:00:00.000Z","promptVersion":3},}\n');
+    const before = readFileSync(path);
+    const on = await runCli(["telemetry", "on"], { env: isolated.env });
+    assert.equal(on.code, 1, on.stderr);
+    assert.ok(on.stderr.includes(`${path} is not valid JSON, so Caveman left it untouched.`), on.stderr);
+    assert.deepEqual(readFileSync(path), before);
+    // whoami only reads: it says the same, then answers as signed out.
+    const whoami = await runCli(["whoami"], { env: isolated.env });
+    assert.ok(whoami.stderr.includes(`${path} is not valid JSON`), whoami.stderr);
+    assert.match(whoami.stderr, /not logged in/);
+    assert.doesNotMatch(whoami.stderr, /SyntaxError|Unexpected token|Expected/);
+    assert.deepEqual(readFileSync(path), before);
+    // Every reader takes the BOM the writers accept.
+    writeFileSync(path, `\uFEFF${JSON.stringify({ think: { mode: "record" } })}`);
+    const get = await runCli(["config", "get", "think.mode"], { env: isolated.env, prefix: "tools" });
+    assert.match(get.stdout, /^think\.mode = record  \(global\)$/m);
   } finally {
     isolated.cleanup();
   }
@@ -196,6 +247,28 @@ test("project allowlist contributes local capability sources only", async () => 
   }
 });
 
+// Hand-edited like the hooks' repo config: a BOM (or PowerShell 5.1's UTF-16LE),
+// comments and trailing commas still apply the overlay.
+for (const [label, encode] of [
+  ["a BOM, comments and trailing commas", (text) => Buffer.from(`\uFEFF${text}`, "utf8")],
+  ["UTF-16LE", (text) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")])],
+]) {
+  test(`project overlay with ${label} still applies`, async () => {
+    const isolated = isolatedCliEnv();
+    writeGlobal(isolated.home, { think: { toon: true } });
+    const cwd = mkdtempSync(join(tmpdir(), "cave-overlay-"));
+    mkdirSync(join(cwd, ".caveman"), { recursive: true });
+    writeFileSync(join(cwd, ".caveman", "config.json"), encode('{\n  // team default\n  "think": { "toon": false, /* "//" in a value survives: */ "x": "a//b", },\n}\n'));
+    try {
+      const get = await runCli(["config", "get", "think.toon"], { env: isolated.env, prefix: "tools", cwd });
+      assert.equal(get.code, 0, get.stderr);
+      assert.match(get.stdout, /^think\.toon = false  \(project\)$/m);
+    } finally {
+      isolated.cleanup();
+    }
+  });
+}
+
 test("invalid stored mode fails closed to record and is surfaced", async () => {
   const harness = startEnvHarness({ think: { mode: "observe" } });
   try {
@@ -221,5 +294,45 @@ test("config surface rejects account and consent keys without writing", async ()
     }
   } finally {
     isolated.cleanup();
+  }
+});
+
+// #1457: proxyYamlMode() read the proxy's top-level `mode:` with
+// /^\s*mode\s*:/m. Under /m, `^` matches the start of EVERY line and `\s*`
+// eats the indentation, so the pattern meant "`mode:` at any depth", not "a
+// top-level key". caveman.yaml legitimately carries a second, nested one --
+// `middleware.mode` (proxy/internal/config/middleware.go) -- and the proxy
+// resolves keys by NAME (yaml.v3), so a textual first match let the two
+// disagree about one file.
+//
+// `modeSource === "proxy-yaml"` is deliberately not stamped into CAVEMAN_MODE
+// (the proxy reads the same file itself), so the resolved mode is observed
+// through CAVE_ENGINE_TOON, which start derives from it at index.ts:2745.
+test("start reads only the top-level proxy mode, never a nested middleware.mode", async () => {
+  // Key order must not decide. yaml.v3 resolves by name -> compress; the
+  // textual-first-match regex answered "record" off the nested key above it,
+  // which also made `caveman status` report a mode mismatch that was not real.
+  const nestedFirst = startEnvHarness({}, { yaml: "middleware:\n  mode: record\nmode: compress\n" });
+  // A nested-only mode is not the proxy's mode, so it must not override the
+  // resolved default (think.mode defaults to compress). Today it does: the
+  // CLI resolves `pixel` from a key the proxy reads as middleware config.
+  const nestedOnly = startEnvHarness({}, { yaml: "listen: 127.0.0.1:8787\nmiddleware:\n  mode: pixel\n" });
+  // Guard against over-correcting to "first indented key wins": a real
+  // top-level key still wins over a nested one that follows it.
+  const topLevelFirst = startEnvHarness({}, { yaml: "mode: compress\nmiddleware:\n  mode: record\n" });
+  try {
+    const first = await runStart(nestedFirst);
+    const only = await runStart(nestedOnly);
+    const top = await runStart(topLevelFirst);
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(only.code, 0, only.stderr);
+    assert.equal(top.code, 0, top.stderr);
+    assert.equal(first.proxyEnv.toon, "best-of");
+    assert.equal(only.proxyEnv.toon, "best-of");
+    assert.equal(top.proxyEnv.toon, "best-of");
+  } finally {
+    nestedFirst.isolated.cleanup();
+    nestedOnly.isolated.cleanup();
+    topLevelFirst.isolated.cleanup();
   }
 });

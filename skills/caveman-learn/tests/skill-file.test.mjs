@@ -26,6 +26,16 @@ test("SKILL.md covers the cavemem_offload move", () => {
   assert.match(skill, /cavemem_offload/, "must describe the offload fix kind");
   assert.match(skill, /content_sha256/, "must verify the block against its content hash");
   assert.match(skill, /caveman mem recover/, "must name the byte-exact recovery path");
+  assert.match(skill, /caveman mem remember --stdin/, "must store the block from stdin");
+  assert.doesNotMatch(skill, /mem remember -- "/, "must never put the block on a shell command line");
+});
+
+test("SKILL.md closes the longitudinal outcome loop honestly", () => {
+  assert.match(skill, /caveman learn applied\s+<sink_id>/, "must record a fix only after it passes re-measurement");
+  assert.match(skill, /improved,\s+unchanged, regressed, or insufficient_data/, "must name every longitudinal verdict");
+  assert.match(skill, /Present regressed honestly and offer\s+the exact revert path/, "must disclose regressions and offer reversal");
+  assert.match(skill, /caveman learn simulate <sink_id>/, "may show counterfactual history before a proposal");
+  assert.match(skill, /sums over scanned history and never projects\s+forward/, "must not project simulation results");
 });
 
 test("SKILL.md never turns a behavioral finding into an imperative", () => {

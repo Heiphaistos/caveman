@@ -12,9 +12,12 @@ export type LearnTuiModel = {
   scope: string;
   sessions: string;
   diff?: string;
+  trend?: string[];
   status?: string;
   moves: LearnTuiMove[];
   protected?: string;
+  memory?: string;
+  confirmed?: number;
   findings: number;
   report: string;
 };
@@ -41,6 +44,24 @@ export function learnMoveBody(move: LearnTuiMove): string {
     bold(move.title),
     green(move.detail),
     ...(move.action ? [dim(move.action)] : []),
+  ].join("\n");
+}
+
+export function learnScoreBody(model: LearnTuiModel): string {
+  const confirmed = model.confirmed && model.confirmed > 0
+    ? dim(`${model.confirmed} fix${model.confirmed === 1 ? "" : "es"} measured since you applied them — run caveman learn --all`)
+    : undefined;
+  if (model.score === null) {
+    return [model.sessions, ...(model.status ? [model.status] : []), ...(model.trend ?? []).map(dim), ...(confirmed ? [confirmed] : [])].join("\n");
+  }
+  const score = Math.max(0, Math.min(100, Math.round(model.score)));
+  return [
+    `${green(learnScoreBar(score))}  ${bold(`${score}/100`)}`,
+    ...(confirmed ? [confirmed] : []),
+    dim(model.scope),
+    model.sessions,
+    ...(model.diff ? [amber(model.diff)] : []),
+    ...(model.trend ?? []).map(dim),
   ].join("\n");
 }
 
@@ -85,16 +106,9 @@ export async function renderLearnTui(model: LearnTuiModel): Promise<LearnTuiResu
   p.intro(`${green(bold(" CAVEMAN "))} ${dim("LEARN / LOCAL SETUP")}`);
 
   if (model.score !== null) {
-    const score = Math.max(0, Math.min(100, Math.round(model.score)));
-    const scoreBody = [
-      `${green(learnScoreBar(score))}  ${bold(`${score}/100`)}`,
-      dim(model.scope),
-      model.sessions,
-      ...(model.diff ? [amber(model.diff)] : []),
-    ].join("\n");
-    p.note(scoreBody, "SETUP SCORE");
+    p.note(learnScoreBody(model), "SETUP SCORE");
   } else {
-    p.note([model.sessions, ...(model.status ? [model.status] : [])].join("\n"), "LEARN RESULT");
+    p.note(learnScoreBody(model), "LEARN RESULT");
   }
 
   if (model.moves.length > 0) {
@@ -102,26 +116,27 @@ export async function renderLearnTui(model: LearnTuiModel): Promise<LearnTuiResu
       const number = dim(String(index + 1).padStart(2, "0"));
       return `${number}  ${learnMoveBody(move)}`;
     });
-    p.note(moves.join("\n\n"), "TOP MOVES");
+    p.note(moves.join("\n\n"), "TOP FINDINGS");
   }
 
   if (model.protected) {
-    p.log.warn(`${bold("Protected")}  ${model.protected}`);
+    p.log.warn(`${bold("Needed")}  ${model.protected}`);
   }
+  if (model.memory) p.log.info(model.memory);
 
   const options: Array<{ value: LearnTuiAction; label: string; hint?: string }> = [];
   if (model.moves.length > 0) {
     options.push({
       value: "implement",
       label: "Implement with agent",
-      hint: "Claude Code or Codex · approval before edits",
+      hint: "Claude Code or Codex · asks before every edit",
     });
   }
   if (model.findings > 0) {
     options.push({
       value: "details",
       label: `Show all ${model.findings} findings`,
-      hint: "full ids, evidence, and suggestions",
+      hint: "ids, evidence, and suggested fixes",
     });
   }
   options.push(
@@ -149,8 +164,8 @@ export async function renderLearnTui(model: LearnTuiModel): Promise<LearnTuiResu
 
   if (selected === "implement") {
     const focus = await p.text({
-      message: "Anything agent should focus on?",
-      placeholder: "Press Enter to work through all top moves",
+      message: "Anything the agent should focus on?",
+      placeholder: "Press Enter to work through all top findings",
       defaultValue: "",
     });
     if (p.isCancel(focus)) {

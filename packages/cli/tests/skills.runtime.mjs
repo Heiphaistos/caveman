@@ -59,7 +59,7 @@ test("skills install writes caveman-learn SKILL.md, matching the canonical artif
   assert.equal(
     written,
     readFileSync(canonicalLearn, "utf8"),
-    "the CLI-embedded skill must stay byte-identical to public/skills/caveman-learn/SKILL.md",
+    "the CLI-embedded skill must stay byte-identical to skills/caveman-learn/SKILL.md",
   );
 });
 
@@ -109,7 +109,7 @@ test("skills install caveman-explore --agent codex fails closed with unchanged m
   assert.equal(out.code, 2, "codex explorer install must fail closed");
   assert.match(
     out.stderr,
-    /caveman explore: only --agent claude is wired today \(codex needs verified transcript isolation first — see docs\/FASTCONTEXT_EXPLORER_SPEC\.md\)\. got: codex/,
+    /caveman explore: only --agent claude is wired today \(codex needs verified transcript isolation first\)\. got: codex/,
   );
   assert.ok(!existsSync(join(dir, "SKILL.md")), "guard must run before writing");
 });
@@ -155,6 +155,8 @@ test("skills list --json exposes closed metadata and deterministic suites", asyn
       "caveman-manage",
       "caveman-optimize",
       "caveman-setup",
+      "megacave",
+      "ultracave",
     ],
   );
 });

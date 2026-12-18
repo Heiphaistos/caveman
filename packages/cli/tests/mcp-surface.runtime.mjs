@@ -23,11 +23,12 @@ const cli = join(here, "..", "dist", "index.js");
 const { buildWrapEnv } = await import(`${pathToFileURL(cli).href}?mcp-surface`);
 const { PROFILES } = await import(pathToFileURL(join(here, "..", "dist", "agents.generated.js")).href);
 
+// The global config lives at $CAVEMAN_HOME/cloud.json; pass the CAVEMAN_HOME
+// (isolatedCliEnv uses the temp home itself).
 function writeGlobal(home, value) {
-  const dir = join(home, ".caveman-cloud");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "config.json"), JSON.stringify(value, null, 2), { mode: 0o600 });
-  return join(dir, "config.json");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "cloud.json"), JSON.stringify(value, null, 2), { mode: 0o600 });
+  return join(home, "cloud.json");
 }
 
 // ── config parsing: the four accepted values, and everything else refused ──────
@@ -65,7 +66,7 @@ test("config rejects an unknown MCP surface and leaves the file byte-identical",
   try {
     const out = await runCli(["config", "set", "execute.mcp", "markers"], { env: isolated.env, prefix: "tools" });
     assert.equal(out.code, 2);
-    assert.equal(out.stderr, 'not an MCP surface: "markers" — valid: auto | marker-only | true | false\n');
+    assert.equal(out.stderr, 'not an MCP surface: "markers" — valid: auto | codemode | marker-only | true | false\n');
     assert.deepEqual(readFileSync(path), before);
   } finally {
     isolated.cleanup();
@@ -114,7 +115,7 @@ async function wrapCodex({ mcp, preinstalled = false }) {
   const binDir = join(home, "bin");
   mkdirSync(binDir, { recursive: true });
   mkdirSync(join(home, ".caveman", "mcp"), { recursive: true });
-  writeGlobal(home, { execute: { mcp, browse_tool: false }, think: { shrink: false } });
+  writeGlobal(join(home, ".caveman"), { execute: { mcp, browse_tool: false }, think: { shrink: false } });
   if (preinstalled) writeFileSync(join(home, ".caveman", "mcp", "codex.json"), "{}");
 
   writeFileSync(join(binDir, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -284,8 +285,9 @@ function openclawBase() {
     models: {
       providers: {
         myprov: {
+          baseUrl: "https://relay.example/tenant/v1",
           apiKey: "${MYPROV_API_KEY}",
-          api: "openai-completions",
+          api: "openai-responses",
           models: [{ id: "gpt-test", name: "GPT Test" }],
         },
       },
@@ -306,7 +308,7 @@ function renderOpenclawConfig(mcpMode) {
   try {
     const agent = PROFILES.find((p) => p.id === "openclaw");
     assert.ok(agent, "missing generated openclaw profile");
-    const env = buildWrapEnv(agent, "http://127.0.0.1:19500", mcpMode);
+    const env = buildWrapEnv(agent, "http://127.0.0.1:19500", mcpMode, [], { compat_upstreams: { myprov: "https://relay.example/tenant" } });
     return JSON.parse(readFileSync(env.OPENCLAW_CONFIG_PATH, "utf8"));
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
@@ -327,7 +329,7 @@ test("config-file agents get the caveman MCP server under auto and not under mar
     assert.ok(stripped.mcp === undefined || stripped.mcp.servers === undefined
       || Object.keys(stripped.mcp.servers).length > 0);
     // Everything else the overlay does must survive untouched.
-    assert.equal(stripped.models.providers.caveman.headers["x-cave-agent"], "openclaw");
+    assert.equal(stripped.models.providers.myprov.headers["x-cave-agent"], "openclaw");
   }
 });
 
@@ -338,7 +340,7 @@ test("a config-file agent's recovery signal follows what this launch actually in
     const binDir = join(home, "bin");
     mkdirSync(binDir, { recursive: true });
     mkdirSync(join(home, ".caveman", "mcp"), { recursive: true });
-    writeGlobal(home, { execute: { mcp: mode, browse_tool: false }, think: { shrink: false } });
+    writeGlobal(join(home, ".caveman"), { execute: { mcp: mode, browse_tool: false }, think: { shrink: false } });
     const { base } = openclawBase();
     writeFileSync(join(binDir, "openclaw"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     writeFileSync(join(binDir, "caveman-mcp"), `#!/bin/sh
